@@ -183,7 +183,7 @@ app.mount("/static", CachedStaticFiles(directory=str(STATIC_DIR)), name="static"
 templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
 templates.env.filters["reltime"] = _format_rel_time
 
-ASSET_VERSION = "20261217m"
+ASSET_VERSION = "20261217n"
 VISITOR_COOKIE_NAME = "binlog_vid"
 _comment_rate: dict[str, list[float]] = defaultdict(list)
 
@@ -589,6 +589,7 @@ async def api_admin_overview():
     return JSONResponse(
         content={
             "total": stats["total"],
+            "invalid_count": stats["invalid_count"],
             "under_100": stats["under_100"],
             "with_content": stats["with_content"],
             "ai_done": stats["ai_done"],

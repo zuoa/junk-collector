@@ -163,8 +163,10 @@
     const llm = data.llm || {};
     const prog = llm.progress || {};
     els.llmStatsLine.innerHTML =
-      `已采集正文 <strong>${data.with_content}</strong>/${data.total} 条 · ` +
-      `AI 已分析 <strong>${data.ai_done}</strong> 条 · 待分析 <strong>${data.ai_pending}</strong> 条` +
+      `有效情报 <strong>${data.total}</strong> 条（已含正文 ${data.with_content}）· ` +
+      `AI 已析 <strong>${data.ai_done}</strong> 条` +
+      (data.invalid_count ? `（已过滤无效/求助帖 <strong>${data.invalid_count}</strong> 条）` : "") +
+      ` · 待分析 <strong>${data.ai_pending}</strong> 条` +
       (data.ai_error ? ` · <span style="color:var(--accent-copper)">失败 ${data.ai_error} 条</span>` : "");
 
     // Live AI runner telemetry banner
@@ -313,7 +315,11 @@
       els.llmFeedback.hidden = false;
       if (data.ok) {
         const preview = (data.samples || [])
-          .map((s) => `· [${escHtml(s.deal_type || "情报")}] ${s.product_name ? `<strong>${escHtml(s.product_name)}</strong> · ` : ""}${escHtml(s.one_liner || s.title)}`)
+          .map((s) =>
+            s.is_valid === false
+              ? `· <span style="opacity:0.75">[已过滤无效] ${escHtml(s.title)}（${escHtml(s.invalid_reason || "非资讯帖")}）</span>`
+              : `· [${escHtml(s.deal_type || "情报")}] ${s.product_name ? `<strong>${escHtml(s.product_name)}</strong> · ` : ""}${escHtml(s.one_liner || s.title)}`
+          )
           .join("<br>");
         els.llmFeedback.className = "cred-feedback is-ok";
         els.llmFeedback.innerHTML =

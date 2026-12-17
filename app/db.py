@@ -151,6 +151,8 @@ def init_db() -> None:
             ("worth_down", "INTEGER DEFAULT 0"),
             ("comment_count", "INTEGER DEFAULT 0"),
             ("product_name", "TEXT DEFAULT ''"),
+            ("is_valid", "INTEGER DEFAULT 1"),
+            ("invalid_reason", "TEXT DEFAULT ''"),
         ]
         for col_name, col_def in migrations:
             if col_name not in existing_cols:
@@ -159,6 +161,7 @@ def init_db() -> None:
         conn.execute("CREATE INDEX IF NOT EXISTS idx_items_llm_status ON items(llm_status, published_ts DESC);")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_items_deal_type ON items(deal_type, published_ts DESC);")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_items_content_fetched ON items(content_fetched, published_ts DESC);")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_items_valid_pub ON items(is_valid, published_ts DESC);")
 
         # Community votes ("值" = 1 / "不值" = -1) with per-visitor uniqueness
         conn.execute(
@@ -347,12 +350,16 @@ def query_items(
     max_price: Optional[float] = None,
     has_price_only: bool = False,
     ai_only: bool = False,
+    include_invalid: bool = False,
     sort: str = "latest",
     limit: int = 50,
     offset: int = 0,
 ) -> dict[str, Any]:
     where = []
     params: list[Any] = []
+
+    if not include_invalid:
+        where.append("COALESCE(is_valid, 1) = 1")
 
     if category and category != "all":
         where.append("category = ?")
@@ -432,6 +439,8 @@ def get_item_by_id(item_id: int) -> Optional[dict[str, Any]]:
                    price_text, price_cny, price_note, mall, summary, content, content_fetched,
                    tags_json, hardware_json, product_name, deal_type, ai_summary, ai_verdict, worth_stars,
                    llm_status, llm_model, llm_analyzed_ts,
+                   COALESCE(is_valid, 1) AS is_valid,
+                   COALESCE(invalid_reason, '') AS invalid_reason,
                    COALESCE(worth_up, 0) AS worth_up,
                    COALESCE(worth_down, 0) AS worth_down,
                    COALESCE(comment_count, 0) AS comment_count,
@@ -455,7 +464,7 @@ def get_related_items(category: str, exclude_id: int, limit: int = 6) -> list[di
             SELECT id, title, source_name, category, price_text, price_cny,
                    deal_type, worth_stars, published_ts
             FROM items
-            WHERE category = ? AND id != ?
+            WHERE category = ? AND id != ? AND COALESCE(is_valid, 1) = 1
             ORDER BY published_ts DESC
             LIMIT ?
             """,
@@ -719,6 +728,8 @@ def save_item_llm_analysis(item_id: int, analysis: dict[str, Any], model_name: s
     price_note = (analysis.get("price_note") or "").strip()[:80]
     worth_stars = max(1, min(5, int(analysis.get("worth_stars") or 3)))
     junk_score = max(1, min(100, int(analysis.get("junk_score") or (worth_stars * 18))))
+    is_valid = 1 if analysis.get("is_valid", True) else 0
+    invalid_reason = (analysis.get("invalid_reason") or "").strip()[:80] if not is_valid else ""
     ai_price_text = (analysis.get("price_text") or "").strip()[:24]
     ai_price_cny = analysis.get("price_cny")
     if isinstance(ai_price_cny, (int, float)) and 0.1 <= float(ai_price_cny) <= 99999:
@@ -742,6 +753,8 @@ def save_item_llm_analysis(item_id: int, analysis: dict[str, Any], model_name: s
                 llm_analyzed_ts = ?,
                 llm_model = ?,
                 llm_error = '',
+                is_valid = ?,
+                invalid_reason = ?,
                 product_name = ?,
                 deal_type = ?,
                 hardware_json = ?,
@@ -759,6 +772,8 @@ def save_item_llm_analysis(item_id: int, analysis: dict[str, Any], model_name: s
             (
                 now,
                 model_name[:80],
+                is_valid,
+                invalid_reason,
                 product_name,
                 deal_type,
                 json.dumps(hardware[:5], ensure_ascii=False),
@@ -787,16 +802,25 @@ def mark_item_llm_error(item_id: int, error_msg: str) -> None:
 
 def get_stats() -> dict[str, Any]:
     with get_conn() as conn:
-        total = conn.execute("SELECT COUNT(*) FROM items").fetchone()[0]
-        under_100 = conn.execute("SELECT COUNT(*) FROM items WHERE price_cny IS NOT NULL AND price_cny <= 100").fetchone()[0]
-        with_content = conn.execute("SELECT COUNT(*) FROM items WHERE LENGTH(COALESCE(content, '')) > 20").fetchone()[0]
+        total = conn.execute("SELECT COUNT(*) FROM items WHERE COALESCE(is_valid, 1) = 1").fetchone()[0]
+        invalid_count = conn.execute("SELECT COUNT(*) FROM items WHERE COALESCE(is_valid, 1) = 0").fetchone()[0]
+        under_100 = conn.execute(
+            "SELECT COUNT(*) FROM items WHERE COALESCE(is_valid, 1) = 1 AND price_cny IS NOT NULL AND price_cny <= 100"
+        ).fetchone()[0]
+        with_content = conn.execute(
+            "SELECT COUNT(*) FROM items WHERE COALESCE(is_valid, 1) = 1 AND LENGTH(COALESCE(content, '')) > 20"
+        ).fetchone()[0]
         ai_done = conn.execute("SELECT COUNT(*) FROM items WHERE llm_status = 'done'").fetchone()[0]
         ai_pending = conn.execute("SELECT COUNT(*) FROM items WHERE llm_status = 'pending'").fetchone()[0]
         ai_error = conn.execute("SELECT COUNT(*) FROM items WHERE llm_status = 'error'").fetchone()[0]
-        cat_rows = conn.execute("SELECT category, COUNT(*) AS cnt FROM items GROUP BY category").fetchall()
-        src_rows = conn.execute("SELECT source_id, COUNT(*) AS cnt FROM items GROUP BY source_id").fetchall()
+        cat_rows = conn.execute(
+            "SELECT category, COUNT(*) AS cnt FROM items WHERE COALESCE(is_valid, 1) = 1 GROUP BY category"
+        ).fetchall()
+        src_rows = conn.execute(
+            "SELECT source_id, COUNT(*) AS cnt FROM items WHERE COALESCE(is_valid, 1) = 1 GROUP BY source_id"
+        ).fetchall()
         dt_rows = conn.execute(
-            "SELECT deal_type, COUNT(*) AS cnt FROM items WHERE deal_type != '' GROUP BY deal_type"
+            "SELECT deal_type, COUNT(*) AS cnt FROM items WHERE COALESCE(is_valid, 1) = 1 AND deal_type != '' GROUP BY deal_type"
         ).fetchall()
         run_rows = conn.execute("SELECT * FROM source_runs ORDER BY last_run_ts DESC").fetchall()
         last_update = conn.execute("SELECT MAX(last_run_ts) FROM source_runs").fetchone()[0] or 0
@@ -809,6 +833,7 @@ def get_stats() -> dict[str, Any]:
 
     return {
         "total": total,
+        "invalid_count": invalid_count,
         "under_100": under_100,
         "with_content": with_content,
         "ai_done": ai_done,

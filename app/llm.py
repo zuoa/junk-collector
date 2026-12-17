@@ -17,25 +17,30 @@ from app.db import (
     save_item_llm_analysis,
 )
 
-DEAL_TYPES = ("好价爆料", "个人二手", "刷机固件", "拆机评测", "改装教程", "避坑求助")
+DEAL_TYPES = ("好价爆料", "个人二手", "刷机固件", "拆机评测", "改装教程", "避坑警示")
 
-SYSTEM_PROMPT = """你是一名资深中文数码硬件玩家（“垃圾佬”），擅长从电商好价、二手闲置、路由器/NAS 刷机帖、拆机评测和洋垃圾情报中提取高价值结构化信息。
+SYSTEM_PROMPT = """你是一名资深中文数码硬件玩家（“垃圾佬”）情报编辑，负责筛选并提炼真正有资讯价值的电子设备情报。
 请严格仅输出一个合法的 JSON 对象（不要输出 markdown 代码块外的任何说明文字），包含以下字段：
 {
-  "product_name": "最适合直接去闲鱼搜索二手/比价的精炼商品名称（<=20字，仅保留品牌+核心型号/品类，例如 小米 AX3000T、联想 WL300 鼠标、J4125 工控小主机、RTX 3070Ti；严禁包含 移动端/国补/包邮/求助/刷机/实测/价格 等非商品名修饰词；若帖子没有具体可购买的硬件商品则留空字符串）",
+  "is_valid": true,
+  "invalid_reason": "若 is_valid 为 false，用<=20字说明原因（如：个人装机求助帖 / 故障提问 / 求软件链接 / 纯水帖）；若有效则留空字符串",
+  "product_name": "最适合直接去闲鱼搜索二手/比价的精炼商品名称（<=20字，仅保留品牌+核心型号/品类，例如 小米 AX3000T、联想 WL300 鼠标、J4125 工控小主机、RTX 3070Ti；严禁包含 移动端/国补/包邮/求助/刷机/实测/价格 等非商品名修饰词；若无具体可购买商品则留空）",
   "one_liner": "一句话核心结论（<=45字，去标题党，直击物品、核心规格、价格或折腾价值）",
   "hardware": ["主要硬件或核心芯片型号，最多4个，例如 N100、I226-V、AX3000T、RX580、RTL9617"],
   "price_text": "精准标价，如 ¥65 或 $199；若正文与标题均无明确价格则留空字符串",
   "price_cny": 65,
   "price_note": "入手条件/成色/坑点简注，如 明盘包邮·无电源 或 需国补+淘金币；无则留空",
-  "deal_type": "必须从以下6选1：好价爆料 | 个人二手 | 刷机固件 | 拆机评测 | 改装教程 | 避坑求助",
+  "deal_type": "必须从以下6选1：好价爆料 | 个人二手 | 刷机固件 | 拆机评测 | 改装教程 | 避坑警示",
   "category": "必须从以下6选1：deals | secondhand | minipc_nas | diy_parts | tinker | overseas",
   "tags": ["2到4个精炼短标签，每个<=6字，如 百元白菜、OpenWrt、准系统、低功耗、PoE、可刷机"],
   "verdict": "给垃圾佬的实操建议或避坑提醒（<=60字，具体指出性价比、可玩性或潜在坑点）",
   "worth_stars": 4,
   "junk_score": 82
 }
-规则：
+有效性判定规则（非常重要）：
+- is_valid = true（保留展示）：电商好价/白菜/国补爆料、个人二手闲置出清、路由器/矿渣刷机固件与可复现改造教程、真实拆机/功耗/性能评测、硬件新品/降价资讯、有具体型号和实锤证据的翻车避坑警示。
+- is_valid = false（标记无效并自动隐藏）：纯求助/提问帖（如"求写配置""锐评配置""预算X元求推荐""这配置行不行""黑屏/掉驱动/插几pin/烤机低怎么办""求工具箱/软件链接"）、纯闲聊水帖、无具体硬件价值的纯求购或情绪吐槽、非电子数码内容。
+其他规则：
 - product_name 必须干净精炼，可以直接粘贴到闲鱼搜索框搜到同款商品；切勿照抄整句标题。
 - 若无价格，price_text 设为 ""，price_cny 设为 null。
 - 若价格为美元等外币，price_text 保留原币种（如 $199），price_cny 折算为人民币近似数字。
@@ -216,7 +221,16 @@ def _normalize_analysis(raw: dict[str, Any]) -> dict[str, Any]:
     if not product_name and hardware:
         product_name = hardware[0][:28]
 
+    is_valid_raw = raw.get("is_valid", True)
+    if isinstance(is_valid_raw, str):
+        is_valid = is_valid_raw.strip().lower() not in ("false", "0", "no", "否")
+    else:
+        is_valid = bool(is_valid_raw)
+    invalid_reason = str(raw.get("invalid_reason") or "").strip()[:80] if not is_valid else ""
+
     return {
+        "is_valid": is_valid,
+        "invalid_reason": invalid_reason,
         "product_name": product_name,
         "one_liner": str(raw.get("one_liner") or "").strip(),
         "hardware": hardware,
@@ -329,6 +343,8 @@ async def analyze_batch(
                                 samples.append(
                                     {
                                         "title": item.get("title", "")[:40],
+                                        "is_valid": parsed["is_valid"],
+                                        "invalid_reason": parsed["invalid_reason"],
                                         "product_name": parsed["product_name"],
                                         "deal_type": parsed["deal_type"],
                                         "hardware": parsed["hardware"],
