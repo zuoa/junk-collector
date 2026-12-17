@@ -210,7 +210,7 @@ def upsert_items(rows: list[dict[str, Any]]) -> int:
             existing = conn.execute(
                 "SELECT id, replies, price_text, content, content_fetched FROM items WHERE url_hash = ?", (uh,)
             ).fetchone()
-            item_content = (item.get("content") or "")[:6000]
+            item_content = (item.get("content") or "")[:16000]
             item_content_fetched = 1 if item.get("content_fetched") else 0
             if existing:
                 # Refresh dynamic fields; backfill content if newly available
@@ -640,7 +640,7 @@ def update_item_content(
     tags: Optional[list[str]] = None,
     junk_score: Optional[int] = None,
 ) -> None:
-    clean_content = (content or "").strip()[:6000]
+    clean_content = (content or "").strip()[:16000]
     with get_conn() as conn:
         existing = conn.execute("SELECT summary, price_text, price_cny FROM items WHERE id = ?", (item_id,)).fetchone()
         if not existing:

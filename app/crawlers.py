@@ -834,7 +834,7 @@ def _pick_zh_subtitle(subtitles: list[dict[str, Any]]) -> dict[str, Any] | None:
     return None
 
 
-def _format_subtitle_lines(body_list: list[dict[str, Any]], max_len: int = 5200) -> str:
+def _format_subtitle_lines(body_list: list[dict[str, Any]], max_len: int = 15000) -> str:
     lines = []
     for seg in body_list:
         txt = _WS_COLLAPSE.sub(" ", str(seg.get("content") or "")).strip()
@@ -906,15 +906,15 @@ async def fetch_bilibili_subtitle_body(client: httpx.AsyncClient, url: str) -> t
                     rs = await client.get(sub_url, headers={"User-Agent": hdrs["User-Agent"], "Referer": "https://www.bilibili.com/"}, timeout=14.0)
                     if rs.status_code == 200:
                         sbody = rs.json().get("body") or []
-                        subtitle_text = _format_subtitle_lines(sbody, max_len=5200)
+                        subtitle_text = _format_subtitle_lines(sbody, max_len=15000)
 
     blocks = [meta_line]
     if desc and desc != "-":
-        blocks.append(f"【视频简介】\n{desc[:800]}")
+        blocks.append(f"【视频简介】\n{desc[:1000]}")
     if subtitle_text:
         blocks.append(f"【视频中文字幕 · {subtitle_doc}】\n{subtitle_text}")
 
-    full_text = "\n\n".join(b for b in blocks if b).strip()[:6000]
+    full_text = "\n\n".join(b for b in blocks if b).strip()[:16000]
     return full_text, {"has_subtitle": bool(subtitle_text), "logged_in": logged_in, "subtitle_doc": subtitle_doc}
 
 

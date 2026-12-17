@@ -106,7 +106,7 @@ async def _call_chat_completion(
     api_key: str,
     model: str,
     messages: list[dict[str, str]],
-    max_tokens: int = 1024,
+    max_tokens: int = 2048,
     temperature: float = 0.2,
     json_mode: bool = True,
     disable_thinking: bool = False,
@@ -295,8 +295,8 @@ async def analyze_batch(
                     async with sem:
                         _llm_progress["current_title"] = (item.get("title") or "")[:45]
                         raw_body = (item.get("content") or item.get("summary") or "").strip()
-                        if len(raw_body) > 4500:
-                            body = raw_body[:3200] + "\n\n...（中间略）...\n\n" + raw_body[-1300:]
+                        if len(raw_body) > 12000:
+                            body = raw_body[:8500] + "\n\n...（中间略）...\n\n" + raw_body[-3500:]
                         else:
                             body = raw_body
                         user_prompt = (
@@ -316,7 +316,7 @@ async def analyze_batch(
                                     {"role": "system", "content": SYSTEM_PROMPT},
                                     {"role": "user", "content": user_prompt},
                                 ],
-                                max_tokens=1024,
+                                max_tokens=2048,
                                 temperature=0.2,
                                 json_mode=True,
                                 disable_thinking=disable_think,
