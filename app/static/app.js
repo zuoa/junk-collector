@@ -133,10 +133,10 @@
         : "";
     const cmtHtml = item.comment_count > 0 ? `<span class="reply-stat">${item.comment_count} 站内评</span>` : "";
     const replyHtml = item.replies > 0 ? `<span class="reply-stat">${item.replies} 讨论</span>` : "";
-    const readerLabel = item.llm_status === "done" ? "速览研报" : item.has_content ? "侧栏速览" : "摘要";
+    const readerLabel = item.llm_status === "done" ? "研报" : "速览";
     const readerBtn =
       item.has_content || item.ai_summary || item.summary
-        ? `<button type="button" class="expand-btn" data-open-reader="${item.id}">${readerLabel}</button>`
+        ? `<button type="button" class="op-btn ${item.llm_status === "done" ? "op-ai" : ""}" data-open-reader="${item.id}" title="侧栏快速预览正文与研报 (e)">${readerLabel}</button>`
         : "";
     const goofishTerm = (item.goofish_query || "").trim();
     const goofishBtn = goofishTerm
@@ -160,12 +160,12 @@
             ${voteHtml}
             ${cmtHtml}
             ${replyHtml}
-            ${readerBtn}
           </div>
         </div>
         <div class="col-right">
           <time class="rel-time">${escHtml(item.rel_time || "")}</time>
           <div class="row-ops">
+            ${readerBtn}
             <button type="button" class="op-btn op-star ${isStarred ? "is-starred" : ""}" data-star-id="${item.id}" title="加入本地收藏夹 (s)" aria-label="收藏">
               <svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M5 3.5h10a1 1 0 0 1 1 1v12.2l-6-3.4-6 3.4V4.5a1 1 0 0 1 1-1z"/></svg>
             </button>

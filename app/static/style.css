@@ -537,6 +537,12 @@ kbd {
   cursor: pointer;
 }
 .op-btn:hover { border-color: var(--border-strong); color: var(--ink-primary); background: var(--bg-subtle); }
+.op-ai {
+  color: var(--accent-pcb);
+  border-color: var(--accent-pcb);
+  background: var(--accent-pcb-soft);
+  font-weight: 600;
+}
 .op-star.is-starred {
   color: var(--accent-copper);
   border-color: var(--accent-copper);
