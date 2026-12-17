@@ -1,11 +1,12 @@
 import asyncio
 import calendar
+import hashlib
 import html
 import re
 import time
 from datetime import datetime, timedelta, timezone
 from typing import Any
-from urllib.parse import quote, urljoin
+from urllib.parse import quote, urlencode, urljoin
 
 import feedparser
 import httpx
@@ -493,7 +494,8 @@ async def fetch_bilibili_junk(client: httpx.AsyncClient) -> tuple[int, list[dict
                 url=f"https://www.bilibili.com/video/{bvid}",
                 summary=" · ".join(summary_parts),
                 content=full_bili_body,
-                content_fetched=True,
+                # Leave content_fetched=False so enrich_missing_contents fetches Chinese subtitles when SESSDATA Cookie is set
+                content_fetched=False,
                 mall=f"UP:{author[:8]}" if author else "B站视频",
                 image_url=pic,
                 author=author,
@@ -776,14 +778,158 @@ async def crawl_single_source(client: httpx.AsyncClient, source_id: str) -> dict
         }
 
 
+# Bilibili Wbi mixin key table (official web player parameter signing)
+_BILI_WBI_MIXIN_TAB = [
+    46, 47, 18, 2, 53, 8, 23, 32, 15, 50, 10, 31, 58, 3, 45, 35, 27, 43, 5, 49,
+    33, 9, 42, 19, 29, 28, 14, 39, 12, 38, 41, 13, 37, 48, 7, 16, 24, 55, 40,
+    61, 26, 17, 0, 1, 60, 51, 30, 4, 22, 25, 54, 21, 56, 59, 6, 63, 57, 62, 11,
+    36, 20, 34, 44, 52,
+]
+_wbi_cache: dict[str, Any] = {"key": "", "ts": 0.0}
+
+
+async def _get_bili_wbi_key(client: httpx.AsyncClient, hdrs: dict[str, str]) -> str:
+    now = time.time()
+    if _wbi_cache["key"] and now - _wbi_cache["ts"] < 1800:
+        return _wbi_cache["key"]
+    r = await client.get("https://api.bilibili.com/x/web-interface/nav", headers=hdrs, timeout=12.0)
+    if r.status_code != 200:
+        return ""
+    wbi = ((r.json().get("data") or {}).get("wbi_img")) or {}
+    img_url = wbi.get("img_url") or ""
+    sub_url = wbi.get("sub_url") or ""
+    if not img_url or not sub_url:
+        return ""
+    raw_key = img_url.rsplit("/", 1)[-1].split(".")[0] + sub_url.rsplit("/", 1)[-1].split(".")[0]
+    if len(raw_key) < 64:
+        return ""
+    mixin_key = "".join(raw_key[i] for i in _BILI_WBI_MIXIN_TAB)[:32]
+    _wbi_cache["key"] = mixin_key
+    _wbi_cache["ts"] = now
+    return mixin_key
+
+
+def _sign_bili_wbi(params: dict[str, str], mixin_key: str) -> dict[str, str]:
+    signed = {k: re.sub(r"[!'()*]", "", str(v)) for k, v in params.items()}
+    signed["wts"] = str(int(time.time()))
+    qs = urlencode(sorted(signed.items()))
+    signed["w_rid"] = hashlib.md5((qs + mixin_key).encode("utf-8")).hexdigest()
+    return signed
+
+
+def _pick_zh_subtitle(subtitles: list[dict[str, Any]]) -> dict[str, Any] | None:
+    if not subtitles:
+        return None
+    # Priority: human Chinese CC -> AI Chinese -> any Chinese track
+    for pref in ("zh-cn", "zh-hans", "zh-hk", "zh-tw", "ai-zh"):
+        for s in subtitles:
+            lan = (s.get("lan") or "").lower()
+            if lan == pref and s.get("subtitle_url"):
+                return s
+    for s in subtitles:
+        lan = (s.get("lan") or "").lower()
+        doc = s.get("lan_doc") or ""
+        if ("zh" in lan or "中" in doc) and s.get("subtitle_url"):
+            return s
+    return None
+
+
+def _format_subtitle_lines(body_list: list[dict[str, Any]], max_len: int = 5200) -> str:
+    lines = []
+    for seg in body_list:
+        txt = _WS_COLLAPSE.sub(" ", str(seg.get("content") or "")).strip()
+        if txt:
+            lines.append(txt)
+    if not lines:
+        return ""
+    # Group every 7 subtitle lines into a readable paragraph
+    paragraphs = []
+    for i in range(0, len(lines), 7):
+        paragraphs.append("，".join(lines[i : i + 7]))
+    return "\n\n".join(paragraphs)[:max_len]
+
+
+async def fetch_bilibili_subtitle_body(client: httpx.AsyncClient, url: str) -> tuple[str, dict[str, Any]]:
+    """Fetch Bilibili video metadata + Chinese subtitles (requires user's SESSDATA Cookie for AI subtitles)."""
+    m = re.search(r"(BV[0-9A-Za-z]{10})", url)
+    if not m:
+        return "", {"has_subtitle": False}
+    bvid = m.group(1)
+    cred = get_credential("bilibili_junk")
+    hdrs = _build_cred_headers(cred, referer=f"https://www.bilibili.com/video/{bvid}")
+
+    rv = await client.get(f"https://api.bilibili.com/x/web-interface/view?bvid={bvid}", headers=hdrs, timeout=14.0)
+    if rv.status_code != 200:
+        return "", {"has_subtitle": False}
+    vjson = rv.json()
+    if vjson.get("code") != 0 or not vjson.get("data"):
+        return "", {"has_subtitle": False}
+
+    vd = vjson["data"]
+    cid = vd.get("cid")
+    desc = (vd.get("desc") or "").strip()
+    owner = (vd.get("owner") or {}).get("name") or ""
+    tname = vd.get("tname") or ""
+    stat = vd.get("stat") or {}
+    meta_line = " · ".join(
+        p
+        for p in [
+            f"UP主：{owner}" if owner else "",
+            f"分区：{tname}" if tname else "",
+            f"播放 {stat.get('view', 0)}",
+            f"点赞 {stat.get('like', 0)}",
+            f"投币 {stat.get('coin', 0)}",
+            f"收藏 {stat.get('favorite', 0)}",
+        ]
+        if p
+    )
+
+    subtitle_text = ""
+    subtitle_doc = ""
+    logged_in = False
+    if cid and cred.get("cookie"):
+        mixin_key = await _get_bili_wbi_key(client, hdrs)
+        if mixin_key:
+            params = _sign_bili_wbi({"bvid": bvid, "cid": str(cid)}, mixin_key)
+            rp = await client.get("https://api.bilibili.com/x/player/wbi/v2", params=params, headers=hdrs, timeout=14.0)
+            if rp.status_code == 200:
+                pjson = rp.json()
+                pdata = pjson.get("data") or {}
+                logged_in = bool(pdata.get("login_mid"))
+                subs = ((pdata.get("subtitle") or {}).get("subtitles")) or []
+                chosen = _pick_zh_subtitle(subs)
+                if chosen:
+                    sub_url = chosen["subtitle_url"]
+                    if sub_url.startswith("//"):
+                        sub_url = "https:" + sub_url
+                    subtitle_doc = chosen.get("lan_doc") or chosen.get("lan") or "中文字幕"
+                    rs = await client.get(sub_url, headers={"User-Agent": hdrs["User-Agent"], "Referer": "https://www.bilibili.com/"}, timeout=14.0)
+                    if rs.status_code == 200:
+                        sbody = rs.json().get("body") or []
+                        subtitle_text = _format_subtitle_lines(sbody, max_len=5200)
+
+    blocks = [meta_line]
+    if desc and desc != "-":
+        blocks.append(f"【视频简介】\n{desc[:800]}")
+    if subtitle_text:
+        blocks.append(f"【视频中文字幕 · {subtitle_doc}】\n{subtitle_text}")
+
+    full_text = "\n\n".join(b for b in blocks if b).strip()[:6000]
+    return full_text, {"has_subtitle": bool(subtitle_text), "logged_in": logged_in, "subtitle_doc": subtitle_doc}
+
+
 async def fetch_item_detail_body(client: httpx.AsyncClient, item: dict[str, Any]) -> str:
-    """Fetch full post/deal body for list-only sources (Tieba, Enshan, SMZDM, Chiphell)."""
+    """Fetch full post/deal/subtitle body for detail-capable sources (Bilibili, Tieba, Enshan, SMZDM, Chiphell)."""
     sid = item.get("source_id", "")
     url = item.get("url", "")
     if not url:
         return ""
 
     try:
+        if sid == "bilibili_junk":
+            body, _meta = await fetch_bilibili_subtitle_body(client, url)
+            return body
+
         if sid == "tieba_tuba":
             m = re.search(r"/p/(\d+)", url)
             if not m:

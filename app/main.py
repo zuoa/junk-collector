@@ -42,6 +42,7 @@ from app.db import (
     add_item_comment,
     cast_item_vote,
     delete_item_comment,
+    get_conn,
     get_credential,
     get_item_by_id,
     get_llm_config,
@@ -52,6 +53,7 @@ from app.db import (
     list_credentials,
     list_item_comments,
     query_items,
+    reset_source_content_flag,
     save_credential,
     save_llm_config,
 )
@@ -150,7 +152,7 @@ app.mount("/static", CachedStaticFiles(directory=str(STATIC_DIR)), name="static"
 templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
 templates.env.filters["reltime"] = _format_rel_time
 
-ASSET_VERSION = "20261217i"
+ASSET_VERSION = "20261217j"
 VISITOR_COOKIE_NAME = "binlog_vid"
 _comment_rate: dict[str, list[float]] = defaultdict(list)
 
@@ -628,11 +630,16 @@ async def api_admin_save_credential(source_id: str, payload: dict[str, Any] = Bo
         extra=extra,
         clear_cookie=clear_cookie,
     )
+    reset_count = 0
+    # When user adds/updates a Bilibili SESSDATA cookie, re-queue existing Bilibili items lacking Chinese subtitles
+    if source_id == "bilibili_junk" and "SESSDATA=" in (saved.get("cookie") or ""):
+        reset_count = reset_source_content_flag("bilibili_junk", missing_marker="【视频中文字幕")
     return {
         "ok": True,
         "source_id": source_id,
         "has_cookie": bool(saved["cookie"]),
         "cookie_len": len(saved["cookie"]),
+        "requeued_subtitles": reset_count,
     }
 
 
@@ -643,9 +650,17 @@ async def api_admin_test_credential(source_id: str, payload: Optional[dict[str, 
     if payload:
         await api_admin_save_credential(source_id, payload)
     async with _crawl_lock:
-        results = await crawl_all_sources([source_id])
+        results = await crawl_all_sources([source_id], enrich_limit=10)
         _invalidate_cache()
     res = results[0] if results else {"status": "error", "error": "未知错误"}
+    if source_id == "bilibili_junk":
+        with get_conn() as conn:
+            sub_cnt = conn.execute(
+                "SELECT COUNT(*) FROM items WHERE source_id = 'bilibili_junk' AND content LIKE '%【视频中文字幕%'"
+            ).fetchone()[0]
+        cred_ck = get_credential("bilibili_junk").get("cookie") or ""
+        res["subtitle_count"] = sub_cnt
+        res["has_sessdata"] = "SESSDATA=" in cred_ck
     return {"ok": res.get("status") == "ok", "result": res}
 
 

@@ -37,6 +37,7 @@ SYSTEM_PROMPT = """你是一名资深中文数码硬件玩家（“垃圾佬”�
 规则：
 - 若无价格，price_text 设为 ""，price_cny 设为 null。
 - 若价格为美元等外币，price_text 保留原币种（如 $199），price_cny 折算为人民币近似数字。
+- 若正文包含「【视频中文字幕】」，请自动忽略口播寒暄（如三连、关注、大家好），重点从字幕中提炼真实硬件型号、实测功耗/温度/性能、实际入手价以及UP主提到的暗病或坑点。
 - worth_stars 为 1-5 的整数，junk_score 为 1-100 的整数，综合性价比、折腾价值和稀缺度评分。"""
 
 _JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.S | re.I)
@@ -243,13 +244,17 @@ async def analyze_batch(
             async def _run_one(item: dict[str, Any]):
                 nonlocal analyzed, failed
                 async with sem:
-                    body = (item.get("content") or item.get("summary") or "").strip()[:2200]
+                    raw_body = (item.get("content") or item.get("summary") or "").strip()
+                    if len(raw_body) > 4500:
+                        body = raw_body[:3200] + "\n\n...（中间略）...\n\n" + raw_body[-1300:]
+                    else:
+                        body = raw_body
                     user_prompt = (
                         f"来源：{item.get('source_name', '')} ({item.get('mall', '')})\n"
                         f"标题：{item.get('title', '')}\n"
                         f"初步识别价格：{item.get('price_text') or '无'}\n"
                         f"回复数：{item.get('replies', 0)}\n"
-                        f"正文内容：\n{body or '（仅标题，无更多正文）'}"
+                        f"正文/字幕内容：\n{body or '（仅标题，无更多正文）'}"
                     )
                     try:
                         raw_reply = await _call_chat_completion(

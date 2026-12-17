@@ -209,7 +209,7 @@ def upsert_items(rows: list[dict[str, Any]]) -> int:
             existing = conn.execute(
                 "SELECT id, replies, price_text, content, content_fetched FROM items WHERE url_hash = ?", (uh,)
             ).fetchone()
-            item_content = (item.get("content") or "")[:4000]
+            item_content = (item.get("content") or "")[:6000]
             item_content_fetched = 1 if item.get("content_fetched") else 0
             if existing:
                 # Refresh dynamic fields; backfill content if newly available
@@ -592,6 +592,24 @@ def delete_item_comment(comment_id: int) -> Optional[int]:
     return cnt
 
 
+def reset_source_content_flag(source_id: str, missing_marker: str = "") -> int:
+    """Reset content_fetched=0 for a source (e.g. when Bilibili SESSDATA cookie is added so subtitles get fetched)."""
+    with get_conn() as conn:
+        if missing_marker:
+            cur = conn.execute(
+                """
+                UPDATE items
+                SET content_fetched = 0,
+                    llm_status = CASE WHEN llm_status = 'done' THEN 'pending' ELSE llm_status END
+                WHERE source_id = ? AND COALESCE(content, '') NOT LIKE ?
+                """,
+                (source_id, f"%{missing_marker}%"),
+            )
+        else:
+            cur = conn.execute("UPDATE items SET content_fetched = 0 WHERE source_id = ?", (source_id,))
+    return cur.rowcount
+
+
 def get_items_needing_content(limit: int = 20, source_id: Optional[str] = None) -> list[dict[str, Any]]:
     where = ["content_fetched = 0"]
     params: list[Any] = []
@@ -621,7 +639,7 @@ def update_item_content(
     tags: Optional[list[str]] = None,
     junk_score: Optional[int] = None,
 ) -> None:
-    clean_content = (content or "").strip()[:4000]
+    clean_content = (content or "").strip()[:6000]
     with get_conn() as conn:
         existing = conn.execute("SELECT summary, price_text, price_cny FROM items WHERE id = ?", (item_id,)).fetchone()
         if not existing:

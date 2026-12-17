@@ -371,8 +371,14 @@
       msgEl.hidden = false;
       if (data.ok) {
         const samples = (r.samples || []).slice(0, 2).map((t) => `· ${escHtml(t)}`).join("<br>");
+        let subNote = "";
+        if (sid === "bilibili_junk") {
+          subNote = r.has_sessdata
+            ? ` · 已提取中文字幕累计 <strong>${r.subtitle_count || 0}</strong> 条`
+            : ` · 当前未检测到 SESSDATA（仅简介，填入含 SESSDATA 的 Cookie 可抓中文字幕）`;
+        }
         msgEl.className = "cred-feedback is-ok";
-        msgEl.innerHTML = `<strong>采集成功</strong> · HTTP ${r.http_code} · ${r.latency_ms}ms · 命中 ${r.fetched} 条（新增 ${r.saved} 条）${samples ? `<div style="margin-top:4px;opacity:0.9">${samples}</div>` : ""}`;
+        msgEl.innerHTML = `<strong>采集成功</strong> · HTTP ${r.http_code} · ${r.latency_ms}ms · 命中 ${r.fetched} 条（新增 ${r.saved} 条）${subNote}${samples ? `<div style="margin-top:4px;opacity:0.9">${samples}</div>` : ""}`;
         showToast(`采集成功：命中 ${r.fetched} 条`);
         await loadOverview();
       } else {
