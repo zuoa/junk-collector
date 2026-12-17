@@ -138,7 +138,10 @@
       item.has_content || item.ai_summary || item.summary
         ? `<button type="button" class="expand-btn" data-open-reader="${item.id}">${readerLabel}</button>`
         : "";
-    const goofishQ = encodeURIComponent((item.title || "").slice(0, 22));
+    const goofishTerm = (item.goofish_query || "").trim();
+    const goofishBtn = goofishTerm
+      ? `<a class="op-btn op-goofish" href="https://www.goofish.com/search?q=${encodeURIComponent(goofishTerm)}" target="_blank" rel="noopener noreferrer" title="去闲鱼搜「${escHtml(goofishTerm)}」">闲鱼</a>`
+      : "";
 
     return `
       <li class="feed-row" data-id="${item.id}" data-url="${escHtml(item.url)}" data-title="${escHtml(item.title)}">
@@ -166,7 +169,7 @@
             <button type="button" class="op-btn op-star ${isStarred ? "is-starred" : ""}" data-star-id="${item.id}" title="加入本地收藏夹 (s)" aria-label="收藏">
               <svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M5 3.5h10a1 1 0 0 1 1 1v12.2l-6-3.4-6 3.4V4.5a1 1 0 0 1 1-1z"/></svg>
             </button>
-            <a class="op-btn op-goofish" href="https://www.goofish.com/search?q=${goofishQ}" target="_blank" rel="noopener noreferrer" title="去闲鱼比价/搜二手">闲鱼</a>
+            ${goofishBtn}
           </div>
         </div>
       </li>`;
@@ -285,7 +288,10 @@
             .join("")
         : `<p style="color:var(--ink-muted)">该条目暂未抓取到更多正文内容，可点击下方按钮查看原帖。</p>`;
 
-      const goofishQ = encodeURIComponent((it.hardware && it.hardware[0]) || (it.title || "").slice(0, 22));
+      const goofishTerm = (it.goofish_query || "").trim();
+      const goofishAction = goofishTerm
+        ? `<a class="btn" href="https://www.goofish.com/search?q=${encodeURIComponent(goofishTerm)}" target="_blank" rel="noopener noreferrer">闲鱼搜「${escHtml(goofishTerm)}」↗</a>`
+        : "";
 
       els.drawerBody.innerHTML = `
         <h3 class="reader-title">${escHtml(it.title)}</h3>
@@ -303,7 +309,7 @@
         <div class="reader-actions">
           <a class="btn btn-primary" href="${escHtml(it.url)}" target="_blank" rel="noopener noreferrer">访问原始链接 ↗</a>
           <a class="btn" href="/item/${it.id}">完整详情页</a>
-          <a class="btn" href="https://www.goofish.com/search?q=${goofishQ}" target="_blank" rel="noopener noreferrer">闲鱼比价 ↗</a>
+          ${goofishAction}
         </div>
       `;
     } catch {

@@ -352,3 +352,62 @@ def compute_junk_score(
         score += min(replies, 15)
 
     return min(score, 100)
+
+
+_BRACKET_PREFIX_RE = re.compile(r"^(?:【[^】]{1,24}】|\[[^\]]{1,24}\]|「[^」]{1,12}」|\([^)]{1,16}\)\s*)+")
+_NOISE_PREFIX_RE = re.compile(
+    r"^(?:移动端[:：]|京东[:：]|天猫[:：]|拼多多[:：]|百亿补贴[:：]?|政府补贴\d+%/?|国补\d*%?/?|"
+    r"出一个?|出个|出两[台个只]?|出套|出自用|出一台|收一台|收个|求购|求助|请教|急出|明盘出|闲置出|自用出)\s*"
+)
+_HASH_TAG_RE = re.compile(r"#\S+")
+_TRAILING_PRICE_RE = re.compile(r"(?:[¥￥$]\s*\d[\d,]*(?:\.\d+)?|\d[\d,]*(?:\.\d+)?\s*(?:元|块(?:钱)?|包邮))")
+_PUNCT_SPLIT_RE = re.compile(r"[，,。！？!?\n|｜—–·•：:]+")
+
+
+def clean_product_query(title: str, hardware: Optional[list[str]] = None) -> str:
+    """Fallback product-name cleaner for Goofish search before AI product_name is extracted."""
+    if hardware:
+        for h in hardware:
+            h_clean = str(h).strip()
+            if 2 <= len(h_clean) <= 24:
+                return h_clean
+
+    s = (title or "").strip()
+    s = _HASH_TAG_RE.sub(" ", s)
+    s = _BRACKET_PREFIX_RE.sub("", s).strip()
+    s = _NOISE_PREFIX_RE.sub("", s).strip()
+    s = _TRAILING_PRICE_RE.sub(" ", s)
+    # Remove common non-product clickbait/action phrases
+    for phrase in (
+        "OpenWrt", "ImmortalWrt", "Padavan", "刷机", "救砖", "固件分享", "开telnet",
+        "全网首拆", "拆机", "评测", "开箱", "实测", "上手", "教程", "避雷", "避坑",
+        "怎么样", "值得买吗", "能买吗", "够用吗", "行不行", "怎么办", "推荐一下",
+        "政府补贴", "国家补贴", "官方标配", "现货速发", "顺丰包邮", "包邮",
+    ):
+        s = re.sub(re.escape(phrase), " ", s, flags=re.I)
+
+    # Take the first meaningful clause and trim to 2-3 core tokens (~18 chars)
+    parts = [p.strip() for p in _PUNCT_SPLIT_RE.split(s) if len(p.strip()) >= 2]
+    cand = parts[0] if parts else s
+    cand = re.sub(r"\s+", " ", cand).strip()
+    if len(cand) > 22:
+        words = cand.split(" ")
+        acc = ""
+        for w in words:
+            if len(acc) + len(w) + (1 if acc else 0) <= 22:
+                acc = f"{acc} {w}".strip()
+            else:
+                break
+        cand = acc or cand[:20]
+    return cand.strip()
+
+
+def resolve_goofish_query(item: dict) -> str:
+    """Resolve the best Goofish search query: AI product_name > AI hardware > cleaned title."""
+    pn = (item.get("product_name") or "").strip()
+    if pn:
+        return pn[:28]
+    # If LLM explicitly analyzed this item and left both product_name & hardware empty, it's not a buyable product
+    if item.get("llm_status") == "done" and not item.get("hardware"):
+        return ""
+    return clean_product_query(item.get("title") or "", item.get("hardware") or [])

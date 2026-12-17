@@ -26,6 +26,7 @@ from app.auth import (
     update_password,
     verify_password,
 )
+from app.classifier import resolve_goofish_query
 from app.config import (
     CATEGORIES,
     CATEGORY_MAP,
@@ -152,7 +153,7 @@ app.mount("/static", CachedStaticFiles(directory=str(STATIC_DIR)), name="static"
 templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
 templates.env.filters["reltime"] = _format_rel_time
 
-ASSET_VERSION = "20261217j"
+ASSET_VERSION = "20261217k"
 VISITOR_COOKIE_NAME = "binlog_vid"
 _comment_rate: dict[str, list[float]] = defaultdict(list)
 
@@ -205,6 +206,8 @@ async def index(
         limit=45,
         offset=0,
     )
+    for it in data["items"]:
+        it["goofish_query"] = resolve_goofish_query(it)
     stats = get_stats()
 
     return templates.TemplateResponse(
@@ -238,7 +241,8 @@ async def item_detail_page(request: Request, item_id: int):
     body_raw = (item.get("content") or item.get("summary") or "").strip()
     body_paragraphs = [p.strip() for p in body_raw.split("\n\n") if p.strip()] if body_raw else []
     related = get_related_items(item["category"], item["id"], limit=6)
-    goofish_kw = (item["hardware"][0] if item.get("hardware") else "") or item["title"][:22]
+    goofish_kw = resolve_goofish_query(item)
+    item["goofish_query"] = goofish_kw
 
     vid = (request.cookies.get(VISITOR_COOKIE_NAME) or "").strip()
     my_vote = get_user_vote(item_id, f"v:{vid[:32]}") if (len(vid) >= 16 and vid.isalnum()) else 0
@@ -369,6 +373,7 @@ async def api_items(
         )
         for it in payload["items"]:
             it["rel_time"] = _format_rel_time(it["published_ts"])
+            it["goofish_query"] = resolve_goofish_query(it)
         _api_cache[cache_key] = (now, payload)
 
     etag = _compute_etag({"v": _cache_version, "total": payload["total"], "ids": [i["id"] for i in payload["items"]]})
@@ -391,6 +396,7 @@ async def api_item_detail(item_id: int):
     if not item:
         raise HTTPException(status_code=404, detail="条目不存在")
     item["rel_time"] = _format_rel_time(item["published_ts"])
+    item["goofish_query"] = resolve_goofish_query(item)
     if item.get("llm_analyzed_ts"):
         item["llm_analyzed_rel"] = _format_rel_time(item["llm_analyzed_ts"])
     return JSONResponse(

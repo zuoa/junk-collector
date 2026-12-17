@@ -268,7 +268,7 @@
       els.llmFeedback.hidden = false;
       if (data.ok) {
         const preview = (data.samples || [])
-          .map((s) => `· [${escHtml(s.deal_type || "情报")}] ${escHtml(s.one_liner || s.title)} (${escHtml((s.hardware || []).join(" / "))})`)
+          .map((s) => `· [${escHtml(s.deal_type || "情报")}] ${s.product_name ? `<strong>${escHtml(s.product_name)}</strong> · ` : ""}${escHtml(s.one_liner || s.title)}`)
           .join("<br>");
         els.llmFeedback.className = "cred-feedback is-ok";
         els.llmFeedback.innerHTML =

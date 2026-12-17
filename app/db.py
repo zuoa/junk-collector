@@ -150,6 +150,7 @@ def init_db() -> None:
             ("worth_up", "INTEGER DEFAULT 0"),
             ("worth_down", "INTEGER DEFAULT 0"),
             ("comment_count", "INTEGER DEFAULT 0"),
+            ("product_name", "TEXT DEFAULT ''"),
         ]
         for col_name, col_def in migrations:
             if col_name not in existing_cols:
@@ -381,9 +382,9 @@ def query_items(
             like = f"%{tok}%"
             where.append(
                 "(title LIKE ? OR summary LIKE ? OR content LIKE ? OR tags_json LIKE ? "
-                "OR hardware_json LIKE ? OR ai_summary LIKE ? OR deal_type LIKE ? OR mall LIKE ? OR source_name LIKE ?)"
+                "OR hardware_json LIKE ? OR product_name LIKE ? OR ai_summary LIKE ? OR deal_type LIKE ? OR mall LIKE ? OR source_name LIKE ?)"
             )
-            params.extend([like] * 9)
+            params.extend([like] * 10)
 
     where_sql = f"WHERE {' AND '.join(where)}" if where else ""
 
@@ -400,7 +401,7 @@ def query_items(
             f"""
             SELECT id, url_hash, title, url, source_id, source_name, category,
                    price_text, price_cny, price_note, mall, summary, tags_json,
-                   hardware_json, deal_type, ai_summary, ai_verdict, worth_stars,
+                   hardware_json, product_name, deal_type, ai_summary, ai_verdict, worth_stars,
                    llm_status, llm_model,
                    COALESCE(worth_up, 0) AS worth_up,
                    COALESCE(worth_down, 0) AS worth_down,
@@ -429,7 +430,7 @@ def get_item_by_id(item_id: int) -> Optional[dict[str, Any]]:
             """
             SELECT id, url_hash, title, url, source_id, source_name, category,
                    price_text, price_cny, price_note, mall, summary, content, content_fetched,
-                   tags_json, hardware_json, deal_type, ai_summary, ai_verdict, worth_stars,
+                   tags_json, hardware_json, product_name, deal_type, ai_summary, ai_verdict, worth_stars,
                    llm_status, llm_model, llm_analyzed_ts,
                    COALESCE(worth_up, 0) AS worth_up,
                    COALESCE(worth_down, 0) AS worth_down,
@@ -711,6 +712,7 @@ def save_item_llm_analysis(item_id: int, analysis: dict[str, Any], model_name: s
     now = int(time.time())
     hardware = analysis.get("hardware") or []
     tags = analysis.get("tags") or []
+    product_name = (analysis.get("product_name") or "").strip()[:32]
     deal_type = (analysis.get("deal_type") or "").strip()[:16]
     ai_summary = (analysis.get("one_liner") or "").strip()[:160]
     ai_verdict = (analysis.get("verdict") or "").strip()[:200]
@@ -740,6 +742,7 @@ def save_item_llm_analysis(item_id: int, analysis: dict[str, Any], model_name: s
                 llm_analyzed_ts = ?,
                 llm_model = ?,
                 llm_error = '',
+                product_name = ?,
                 deal_type = ?,
                 hardware_json = ?,
                 ai_summary = ?,
@@ -756,6 +759,7 @@ def save_item_llm_analysis(item_id: int, analysis: dict[str, Any], model_name: s
             (
                 now,
                 model_name[:80],
+                product_name,
                 deal_type,
                 json.dumps(hardware[:5], ensure_ascii=False),
                 ai_summary,

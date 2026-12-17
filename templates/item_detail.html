@@ -83,9 +83,11 @@
           <a class="btn btn-primary detail-cta-main" href="{{ item.url }}" target="_blank" rel="noopener noreferrer">
             前往原站查看原始链接 ↗
           </a>
+          {% if goofish_kw %}
           <a class="btn" href="https://www.goofish.com/search?q={{ goofish_kw | urlencode }}" target="_blank" rel="noopener noreferrer">
-            去闲鱼比价 ↗
+            闲鱼搜「{{ goofish_kw }}」↗
           </a>
+          {% endif %}
           <button type="button" class="btn" id="btnCopyLink">复制本页链接</button>
         </div>
       </header>
@@ -138,6 +140,24 @@
       <section class="spec-section">
         <h2 class="detail-sec-title">提取到的结构化信息</h2>
         <dl class="spec-grid">
+          <div class="spec-cell">
+            <dt>精炼商品名（闲鱼直搜）</dt>
+            <dd>
+              {% if goofish_kw %}
+                <a class="hw-chip" href="https://www.goofish.com/search?q={{ goofish_kw | urlencode }}" target="_blank" rel="noopener noreferrer">
+                  {{ goofish_kw }} ↗
+                </a>
+                {% if item.product_name %}
+                  <span class="spec-muted" style="font-size:11px;margin-left:5px">AI 提取</span>
+                {% else %}
+                  <span class="spec-muted" style="font-size:11px;margin-left:5px">规则清洗</span>
+                {% endif %}
+              {% else %}
+                <span class="spec-muted">无对应实体商品</span>
+              {% endif %}
+            </dd>
+          </div>
+
           <div class="spec-cell">
             <dt>主要硬件 / 型号</dt>
             <dd>

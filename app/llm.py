@@ -22,6 +22,7 @@ DEAL_TYPES = ("好价爆料", "个人二手", "刷机固件", "拆机评测", "�
 SYSTEM_PROMPT = """你是一名资深中文数码硬件玩家（“垃圾佬”），擅长从电商好价、二手闲置、路由器/NAS 刷机帖、拆机评测和洋垃圾情报中提取高价值结构化信息。
 请严格仅输出一个合法的 JSON 对象（不要输出 markdown 代码块外的任何说明文字），包含以下字段：
 {
+  "product_name": "最适合直接去闲鱼搜索二手/比价的精炼商品名称（<=20字，仅保留品牌+核心型号/品类，例如 小米 AX3000T、联想 WL300 鼠标、J4125 工控小主机、RTX 3070Ti；严禁包含 移动端/国补/包邮/求助/刷机/实测/价格 等非商品名修饰词；若帖子没有具体可购买的硬件商品则留空字符串）",
   "one_liner": "一句话核心结论（<=45字，去标题党，直击物品、核心规格、价格或折腾价值）",
   "hardware": ["主要硬件或核心芯片型号，最多4个，例如 N100、I226-V、AX3000T、RX580、RTL9617"],
   "price_text": "精准标价，如 ¥65 或 $199；若正文与标题均无明确价格则留空字符串",
@@ -35,6 +36,7 @@ SYSTEM_PROMPT = """你是一名资深中文数码硬件玩家（“垃圾佬”�
   "junk_score": 82
 }
 规则：
+- product_name 必须干净精炼，可以直接粘贴到闲鱼搜索框搜到同款商品；切勿照抄整句标题。
 - 若无价格，price_text 设为 ""，price_cny 设为 null。
 - 若价格为美元等外币，price_text 保留原币种（如 $199），price_cny 折算为人民币近似数字。
 - 若正文包含「【视频中文字幕】」，请自动忽略口播寒暄（如三连、关注、大家好），重点从字幕中提炼真实硬件型号、实测功耗/温度/性能、实际入手价以及UP主提到的暗病或坑点。
@@ -181,7 +183,12 @@ def _normalize_analysis(raw: dict[str, Any]) -> dict[str, Any]:
         tags = []
     tags = [str(x).strip()[:10] for x in tags if str(x).strip()][:4]
 
+    product_name = str(raw.get("product_name") or "").strip()[:28]
+    if not product_name and hardware:
+        product_name = hardware[0][:28]
+
     return {
+        "product_name": product_name,
         "one_liner": str(raw.get("one_liner") or "").strip(),
         "hardware": hardware,
         "price_text": str(raw.get("price_text") or "").strip(),
@@ -277,6 +284,7 @@ async def analyze_batch(
                             samples.append(
                                 {
                                     "title": item.get("title", "")[:40],
+                                    "product_name": parsed["product_name"],
                                     "deal_type": parsed["deal_type"],
                                     "hardware": parsed["hardware"],
                                     "one_liner": parsed["one_liner"],
