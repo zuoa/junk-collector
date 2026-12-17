@@ -375,6 +375,7 @@ def query_items(
     ai_only: bool = False,
     worth_buy_only: bool = False,
     include_invalid: bool = False,
+    include_unreviewed: bool = False,
     sort: str = "latest",
     limit: int = 50,
     offset: int = 0,
@@ -384,6 +385,13 @@ def query_items(
 
     if not include_invalid:
         where.append("COALESCE(is_valid, 1) = 1")
+
+    if not include_unreviewed:
+        req_review, min_stars = get_public_review_gate()
+        if req_review:
+            where.append("llm_status = 'done'")
+            where.append("COALESCE(worth_stars, 0) >= ?")
+            params.append(min_stars)
 
     if category and category != "all":
         where.append("category = ?")
@@ -494,17 +502,23 @@ def get_item_by_id(item_id: int) -> Optional[dict[str, Any]]:
 
 
 def get_related_items(category: str, exclude_id: int, limit: int = 6) -> list[dict[str, Any]]:
+    req_review, min_stars = get_public_review_gate()
+    extra_sql = "AND llm_status = 'done' AND COALESCE(worth_stars, 0) >= ?" if req_review else ""
+    params: list[Any] = [category, exclude_id]
+    if req_review:
+        params.append(min_stars)
+    params.append(limit)
     with get_conn() as conn:
         rows = conn.execute(
-            """
+            f"""
             SELECT id, title, source_name, category, price_text, price_cny,
                    deal_type, worth_stars, published_ts
             FROM items
-            WHERE category = ? AND id != ? AND COALESCE(is_valid, 1) = 1
+            WHERE category = ? AND id != ? AND COALESCE(is_valid, 1) = 1 {extra_sql}
             ORDER BY published_ts DESC
             LIMIT ?
             """,
-            (category, exclude_id, limit),
+            params,
         ).fetchall()
     return [dict(r) for r in rows]
 
@@ -947,27 +961,62 @@ def mark_item_llm_error(item_id: int, error_msg: str) -> None:
         )
 
 
+def get_public_review_gate() -> tuple[bool, int]:
+    """Return (require_review, min_worth_stars) controlling public homepage visibility."""
+    cfg = get_llm_config()
+    req_review = bool(cfg.get("require_review", True))
+    try:
+        min_stars = max(1, min(5, int(cfg.get("min_worth_stars", 3))))
+    except Exception:
+        min_stars = 3
+    return req_review, min_stars
+
+
+def is_item_publicly_visible(item: dict[str, Any]) -> bool:
+    """Check whether an item passes the public '先审后发' visibility gate."""
+    if int(item.get("is_valid", 1) or 0) != 1:
+        return False
+    req_review, min_stars = get_public_review_gate()
+    if not req_review:
+        return True
+    if item.get("llm_status") != "done":
+        return False
+    return int(item.get("worth_stars") or 0) >= min_stars
+
+
 def get_stats() -> dict[str, Any]:
+    req_review, min_stars = get_public_review_gate()
+    pub_where = "COALESCE(is_valid, 1) = 1 AND llm_status = 'done' AND COALESCE(worth_stars, 0) >= ?" if req_review else "COALESCE(is_valid, 1) = 1"
+    pub_params: tuple[Any, ...] = (min_stars,) if req_review else ()
+
     with get_conn() as conn:
-        total = conn.execute("SELECT COUNT(*) FROM items WHERE COALESCE(is_valid, 1) = 1").fetchone()[0]
+        raw_total = conn.execute("SELECT COUNT(*) FROM items").fetchone()[0]
+        total = conn.execute(f"SELECT COUNT(*) FROM items WHERE {pub_where}", pub_params).fetchone()[0]
         invalid_count = conn.execute("SELECT COUNT(*) FROM items WHERE COALESCE(is_valid, 1) = 0").fetchone()[0]
+        low_star_count = conn.execute(
+            "SELECT COUNT(*) FROM items WHERE COALESCE(is_valid, 1) = 1 AND llm_status = 'done' AND COALESCE(worth_stars, 0) < ?",
+            (min_stars,),
+        ).fetchone()[0]
         under_100 = conn.execute(
-            "SELECT COUNT(*) FROM items WHERE COALESCE(is_valid, 1) = 1 AND price_cny IS NOT NULL AND price_cny <= 100"
+            f"SELECT COUNT(*) FROM items WHERE {pub_where} AND price_cny IS NOT NULL AND price_cny <= 100",
+            pub_params,
         ).fetchone()[0]
         with_content = conn.execute(
-            "SELECT COUNT(*) FROM items WHERE COALESCE(is_valid, 1) = 1 AND LENGTH(COALESCE(content, '')) > 20"
+            "SELECT COUNT(*) FROM items WHERE LENGTH(COALESCE(content, '')) > 20"
         ).fetchone()[0]
         ai_done = conn.execute("SELECT COUNT(*) FROM items WHERE llm_status = 'done'").fetchone()[0]
         ai_pending = conn.execute("SELECT COUNT(*) FROM items WHERE llm_status = 'pending'").fetchone()[0]
         ai_error = conn.execute("SELECT COUNT(*) FROM items WHERE llm_status = 'error'").fetchone()[0]
         cat_rows = conn.execute(
-            "SELECT category, COUNT(*) AS cnt FROM items WHERE COALESCE(is_valid, 1) = 1 GROUP BY category"
+            f"SELECT category, COUNT(*) AS cnt FROM items WHERE {pub_where} GROUP BY category",
+            pub_params,
         ).fetchall()
         src_rows = conn.execute(
-            "SELECT source_id, COUNT(*) AS cnt FROM items WHERE COALESCE(is_valid, 1) = 1 GROUP BY source_id"
+            "SELECT source_id, COUNT(*) AS cnt FROM items GROUP BY source_id"
         ).fetchall()
         dt_rows = conn.execute(
-            "SELECT deal_type, COUNT(*) AS cnt FROM items WHERE COALESCE(is_valid, 1) = 1 AND deal_type != '' GROUP BY deal_type"
+            f"SELECT deal_type, COUNT(*) AS cnt FROM items WHERE {pub_where} AND deal_type != '' GROUP BY deal_type",
+            pub_params,
         ).fetchall()
         run_rows = conn.execute("SELECT * FROM source_runs ORDER BY last_run_ts DESC").fetchall()
         last_update = conn.execute("SELECT MAX(last_run_ts) FROM source_runs").fetchone()[0] or 0
@@ -980,7 +1029,11 @@ def get_stats() -> dict[str, Any]:
 
     return {
         "total": total,
+        "raw_total": raw_total,
         "invalid_count": invalid_count,
+        "low_star_count": low_star_count,
+        "require_review": req_review,
+        "min_worth_stars": min_stars,
         "under_100": under_100,
         "with_content": with_content,
         "ai_done": ai_done,
@@ -996,6 +1049,8 @@ def get_stats() -> dict[str, Any]:
 
 DEFAULT_LLM_CONFIG: dict[str, Any] = {
     "enabled": False,
+    "require_review": True,
+    "min_worth_stars": 3,
     "api_base_url": "https://api.openai.com/v1",
     "api_key": "",
     "model": "gpt-4o-mini",
@@ -1024,6 +1079,8 @@ def get_llm_config() -> dict[str, Any]:
 def save_llm_config(
     *,
     enabled: Optional[bool] = None,
+    require_review: Optional[bool] = None,
+    min_worth_stars: Optional[int] = None,
     api_base_url: Optional[str] = None,
     api_key: Optional[str] = None,
     clear_api_key: bool = False,
@@ -1035,6 +1092,10 @@ def save_llm_config(
     cfg.pop("updated_ts", None)
     if enabled is not None:
         cfg["enabled"] = bool(enabled)
+    if require_review is not None:
+        cfg["require_review"] = bool(require_review)
+    if min_worth_stars is not None:
+        cfg["min_worth_stars"] = max(1, min(5, int(min_worth_stars)))
     if api_base_url is not None and api_base_url.strip():
         cfg["api_base_url"] = api_base_url.strip().rstrip("/")
     if clear_api_key:

@@ -11,6 +11,8 @@
     llmKeyStatus: $("#llmKeyStatus"),
     llmModel: $("#llmModel"),
     llmEnabled: $("#llmEnabled"),
+    llmRequireReview: $("#llmRequireReview"),
+    llmMinStars: $("#llmMinStars"),
     llmBatch: $("#llmBatch"),
     llmConc: $("#llmConc"),
     btnLlmSaveTest: $("#btnLlmSaveTest"),
@@ -188,12 +190,15 @@
   function renderLlmPanel(data) {
     const llm = data.llm || {};
     const prog = llm.progress || {};
+    const blockedTotal = (data.invalid_count || 0) + (data.low_star_count || 0);
+    const gateTag = data.require_review
+      ? `先审后发 · ≥${data.min_worth_stars || 3}星公开`
+      : "直发模式（未开启审核门禁）";
     els.llmStatsLine.innerHTML =
-      `有效情报 <strong>${data.total}</strong> 条（已含正文 ${data.with_content}）· ` +
-      `AI 已析 <strong>${data.ai_done}</strong> 条` +
-      (data.invalid_count ? `（已过滤无效/求助帖 <strong>${data.invalid_count}</strong> 条）` : "") +
-      ` · 待分析 <strong>${data.ai_pending}</strong> 条` +
-      (data.ai_error ? ` · <span style="color:var(--accent-copper)">失败 ${data.ai_error} 条</span>` : "");
+      `已核准公开 <strong>${data.total}</strong> / 入库 <strong>${data.raw_total ?? data.total}</strong> 条（${gateTag}）· ` +
+      `待审队列 <strong>${data.ai_pending}</strong> 条` +
+      (blockedTotal ? ` · 已拦截 <strong>${blockedTotal}</strong> 条（无效 ${data.invalid_count || 0} / 低分 ${data.low_star_count || 0}）` : "") +
+      (data.ai_error ? ` · <span style="color:var(--accent-copper)">异常 ${data.ai_error} 条</span>` : "");
 
     // Live AI runner telemetry banner
     if (llm.running || prog.running) {
@@ -220,13 +225,13 @@
       } else if (llm.enabled) {
         els.llmLiveBanner.className = "cred-feedback is-ok";
         els.llmLiveBanner.innerHTML =
-          `<strong>● 自动 AI 队列已开启</strong>（每 25 秒自动接续分析待处理条目，无需等待）` +
+          `<strong>● 自动 AI 审核队列已开启</strong>（待审队列不为空时每 2 秒自动接续，核验通过且达标后自动推上首页）` +
           (prog.last_summary ? ` · ${escHtml(prog.last_summary)}` : "") +
           errHtml;
       } else {
         els.llmLiveBanner.className = "cred-feedback";
         els.llmLiveBanner.innerHTML =
-          `<strong>○ 自动 AI 分析未开启</strong>（勾选下方「采集后自动 AI 分析」并保存，或点击「立即批量分析待处理」手动触发）` +
+          `<strong>○ 自动 AI 审核未开启</strong>（勾选下方「采集后自动 AI 审核」并保存，待审情报通过核验后才会公开展示）` +
           errHtml;
       }
     }
@@ -237,6 +242,8 @@
       els.llmBaseUrl.value = llm.api_base_url || "https://api.openai.com/v1";
       els.llmModel.value = llm.model || "gpt-4o-mini";
       els.llmEnabled.checked = Boolean(llm.enabled);
+      els.llmRequireReview.checked = llm.require_review !== false;
+      els.llmMinStars.value = String(llm.min_worth_stars || 3);
       els.llmBatch.value = String(llm.batch_size || 12);
       els.llmConc.value = String(llm.concurrency || 3);
       els.llmApiKey.value = "";
@@ -257,7 +264,7 @@
       const res = await apiFetch("/api/admin/overview");
       const data = await res.json();
       const okCount = data.sources.filter((s) => s.status === "ok").length;
-      els.adminSummary.textContent = `${okCount}/${data.sources.length} 源在线 · ${data.total} 条 · AI 已析 ${data.ai_done} 条`;
+      els.adminSummary.textContent = `${okCount}/${data.sources.length} 源在线 · 已公开 ${data.total} 条 · 待审 ${data.ai_pending} 条`;
       renderLlmPanel(data);
       const px = data.proxy || {};
       if (document.activeElement !== els.defaultProxyInput) {
@@ -288,10 +295,37 @@
       api_key: els.llmApiKey.value.trim(),
       model: els.llmModel.value.trim(),
       enabled: els.llmEnabled.checked,
+      require_review: els.llmRequireReview.checked,
+      min_worth_stars: Number(els.llmMinStars.value) || 3,
       batch_size: Number(els.llmBatch.value) || 12,
       concurrency: Number(els.llmConc.value) || 3,
     };
   }
+
+  // Instant-save editorial gate switches (require_review & min_worth_stars) without re-testing LLM API
+  async function saveReviewGateOnly() {
+    try {
+      const res = await apiFetch("/api/admin/llm", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          require_review: els.llmRequireReview.checked,
+          min_worth_stars: Number(els.llmMinStars.value) || 3,
+        }),
+      });
+      if (res.ok) {
+        const modeTxt = els.llmRequireReview.checked
+          ? `先审后发已开启（≥${els.llmMinStars.value} 星公开）`
+          : "已关闭先审后发（直发模式）";
+        showToast(modeTxt);
+        await loadOverview();
+      }
+    } catch {
+      showToast("保存审核策略失败");
+    }
+  }
+  els.llmRequireReview.addEventListener("change", saveReviewGateOnly);
+  els.llmMinStars.addEventListener("change", saveReviewGateOnly);
 
   els.llmForm.addEventListener("submit", async (e) => {
     e.preventDefault();

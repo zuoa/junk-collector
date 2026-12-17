@@ -89,15 +89,28 @@
 
           <div class="cred-field">
             <div class="cred-label-row">
-              <label>批量控制与自动触发</label>
-              <span>防止单次消耗过多 Token</span>
+              <label>审核策略与批量控制（先审后发）</label>
+              <span>默认仅核验通过且 ≥3 星才公开展示</span>
             </div>
             <div class="llm-inline-controls">
               <label class="thumb-toggle" style="font-weight:500">
                 <input type="checkbox" id="llmEnabled" name="enabled">
-                <span>采集后自动 AI 分析</span>
+                <span>采集后自动 AI 审核</span>
               </label>
-              <label class="llm-num-label">每次上限 <input class="cred-input llm-num" id="llmBatch" name="batch_size" type="number" min="1" max="50" value="12"></label>
+              <label class="thumb-toggle" style="font-weight:500">
+                <input type="checkbox" id="llmRequireReview" name="require_review" checked>
+                <span>先审后发（未核验不公开）</span>
+              </label>
+              <label class="llm-num-label">公开门槛
+                <select class="mini-select" id="llmMinStars" name="min_worth_stars" style="height:28px">
+                  <option value="1">≥ 1 星</option>
+                  <option value="2">≥ 2 星</option>
+                  <option value="3" selected>≥ 3 星（推荐）</option>
+                  <option value="4">≥ 4 星（严选）</option>
+                  <option value="5">仅 5 星神价</option>
+                </select>
+              </label>
+              <label class="llm-num-label">每批 <input class="cred-input llm-num" id="llmBatch" name="batch_size" type="number" min="1" max="50" value="12"></label>
               <label class="llm-num-label">并发 <input class="cred-input llm-num" id="llmConc" name="concurrency" type="number" min="1" max="6" value="3"></label>
             </div>
           </div>

@@ -55,6 +55,7 @@ from app.db import (
     get_stats,
     get_user_vote,
     init_db,
+    is_item_publicly_visible,
     list_credentials,
     list_item_comments,
     query_items,
@@ -129,9 +130,10 @@ async def _background_refresh_loop() -> None:
 
 
 async def _background_llm_loop() -> None:
-    """Continuously drain pending LLM queue in polite batches whenever auto-analysis is enabled."""
+    """Continuously drain pending LLM review queue whenever auto-analysis is enabled."""
     await asyncio.sleep(5)
     while True:
+        sleep_sec = 25.0
         try:
             cfg = get_llm_config()
             if cfg.get("enabled") and not is_llm_running():
@@ -140,6 +142,9 @@ async def _background_llm_loop() -> None:
                     res = await analyze_batch(force_run=False)
                     if res.get("analyzed"):
                         _invalidate_cache()
+                        # Keep draining pending review queue briskly while items remain
+                        if get_stats()["ai_pending"] > 0:
+                            sleep_sec = 2.0
                 else:
                     # Backfill real-time price verdicts for already-analyzed priced items
                     pres = await backfill_price_verdicts(limit=8)
@@ -152,7 +157,7 @@ async def _background_llm_loop() -> None:
 
         _llm_wake_event.clear()
         try:
-            await asyncio.wait_for(_llm_wake_event.wait(), timeout=25.0)
+            await asyncio.wait_for(_llm_wake_event.wait(), timeout=sleep_sec)
         except asyncio.TimeoutError:
             pass
         except asyncio.CancelledError:
@@ -200,7 +205,7 @@ app.mount("/static", CachedStaticFiles(directory=str(STATIC_DIR)), name="static"
 templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
 templates.env.filters["reltime"] = _format_rel_time
 
-ASSET_VERSION = "20261217p"
+ASSET_VERSION = "20261217q"
 VISITOR_COOKIE_NAME = "binlog_vid"
 _comment_rate: dict[str, list[float]] = defaultdict(list)
 
@@ -287,6 +292,9 @@ async def item_detail_page(request: Request, item_id: int):
     item = get_item_by_id(item_id)
     if not item:
         raise HTTPException(status_code=404, detail="该情报条目不存在或已被清理")
+    is_admin = is_admin_request(request)
+    if not is_admin and not is_item_publicly_visible(item):
+        raise HTTPException(status_code=404, detail="该情报尚未通过核验或未公开展示")
     cat_info = CATEGORY_MAP.get(item["category"], {"id": item["category"], "label": item["category"]})
     body_raw = (item.get("content") or item.get("summary") or "").strip()
     body_paragraphs = [p.strip() for p in body_raw.split("\n\n") if p.strip()] if body_raw else []
@@ -442,11 +450,13 @@ async def api_items(
 
 
 @app.get("/api/items/{item_id}")
-async def api_item_detail(item_id: int):
+async def api_item_detail(request: Request, item_id: int):
     """Public read-only full content + AI report for a single item (loaded on demand to keep list ultra-fast)."""
     item = get_item_by_id(item_id)
     if not item:
         raise HTTPException(status_code=404, detail="条目不存在")
+    if not is_admin_request(request) and not is_item_publicly_visible(item):
+        raise HTTPException(status_code=404, detail="该情报尚未通过核验或未公开展示")
     item["rel_time"] = _format_rel_time(item["published_ts"])
     item["goofish_query"] = resolve_goofish_query(item)
     if item.get("llm_analyzed_ts"):
@@ -600,6 +610,8 @@ async def api_admin_overview():
     key_masked = f"{raw_key[:6]}...{raw_key[-4:]}" if len(raw_key) > 12 else ("***已保存***" if raw_key else "")
     llm_view = {
         "enabled": bool(llm_raw.get("enabled")),
+        "require_review": bool(llm_raw.get("require_review", True)),
+        "min_worth_stars": int(llm_raw.get("min_worth_stars") or 3),
         "api_base_url": llm_raw.get("api_base_url") or "https://api.openai.com/v1",
         "has_api_key": bool(raw_key),
         "api_key_masked": key_masked,
@@ -615,7 +627,11 @@ async def api_admin_overview():
     return JSONResponse(
         content={
             "total": stats["total"],
+            "raw_total": stats["raw_total"],
             "invalid_count": stats["invalid_count"],
+            "low_star_count": stats["low_star_count"],
+            "require_review": stats["require_review"],
+            "min_worth_stars": stats["min_worth_stars"],
             "under_100": stats["under_100"],
             "with_content": stats["with_content"],
             "ai_done": stats["ai_done"],
@@ -691,6 +707,8 @@ async def api_admin_test_proxy(payload: dict[str, Any] = Body(...)):
 async def api_admin_save_llm(payload: dict[str, Any] = Body(...)):
     saved = save_llm_config(
         enabled=payload.get("enabled"),
+        require_review=payload.get("require_review"),
+        min_worth_stars=payload.get("min_worth_stars"),
         api_base_url=payload.get("api_base_url"),
         api_key=payload.get("api_key"),
         clear_api_key=bool(payload.get("clear_api_key", False)),
@@ -698,11 +716,14 @@ async def api_admin_save_llm(payload: dict[str, Any] = Body(...)):
         batch_size=payload.get("batch_size"),
         concurrency=payload.get("concurrency"),
     )
+    _invalidate_cache()
     if saved.get("enabled"):
         _llm_wake_event.set()
     return {
         "ok": True,
         "enabled": saved["enabled"],
+        "require_review": saved["require_review"],
+        "min_worth_stars": saved["min_worth_stars"],
         "api_base_url": saved["api_base_url"],
         "model": saved["model"],
         "has_api_key": bool(saved.get("api_key")),
