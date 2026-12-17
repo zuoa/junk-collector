@@ -127,6 +127,11 @@
       item.mall && item.mall !== item.source_name
         ? `<span class="mall-text">${escHtml(item.mall)}</span>`
         : "";
+    const voteHtml =
+      item.worth_up > 0 || item.worth_down > 0
+        ? `<span class="vote-mini ${item.worth_up >= item.worth_down ? "is-up" : "is-dn"}">值 ${item.worth_up}${item.worth_down > 0 ? ` / 不值 ${item.worth_down}` : ""}</span>`
+        : "";
+    const cmtHtml = item.comment_count > 0 ? `<span class="reply-stat">${item.comment_count} 站内评</span>` : "";
     const replyHtml = item.replies > 0 ? `<span class="reply-stat">${item.replies} 讨论</span>` : "";
     const readerLabel = item.llm_status === "done" ? "速览研报" : item.has_content ? "侧栏速览" : "摘要";
     const readerBtn =
@@ -149,6 +154,8 @@
             ${mallHtml}
             ${hwHtml}
             ${tagsHtml}
+            ${voteHtml}
+            ${cmtHtml}
             ${replyHtml}
             ${readerBtn}
           </div>

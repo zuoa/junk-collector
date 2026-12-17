@@ -1159,6 +1159,194 @@ kbd {
   .spec-grid { grid-template-columns: 1fr; }
   .related-row { grid-template-columns: 70px 1fr; }
   .related-row .rel-time { display: none; }
+  .vote-box { flex-direction: column; align-items: stretch; }
+  .comment-form-top { flex-direction: column; align-items: stretch; }
+  .comment-nick { width: 100%; }
+}
+
+/* Worth / Not-Worth Vote Bar */
+.vote-box {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  padding: 12px 14px;
+  margin-bottom: 18px;
+  border: 1px solid var(--border-hair);
+  border-radius: var(--radius);
+  background: var(--bg-canvas);
+}
+.vote-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+.vote-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 36px;
+  padding: 0 14px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius);
+  background: var(--bg-surface);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.12s;
+}
+.vote-num {
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  font-variant-numeric: tabular-nums;
+  padding: 1px 6px;
+  border-radius: 99px;
+  background: var(--bg-subtle);
+  color: var(--ink-secondary);
+}
+.vote-up:hover { border-color: var(--accent-pcb); color: var(--accent-pcb); }
+.vote-up.is-active {
+  background: var(--accent-pcb);
+  border-color: var(--accent-pcb);
+  color: #FFFFFF;
+}
+[data-theme="dark"] .vote-up.is-active { color: #091710; }
+.vote-up.is-active .vote-num { background: rgba(255,255,255,0.22); color: inherit; }
+
+.vote-down:hover { border-color: var(--accent-copper); color: var(--accent-copper); }
+.vote-down.is-active {
+  background: var(--accent-copper);
+  border-color: var(--accent-copper);
+  color: #FFFFFF;
+}
+[data-theme="dark"] .vote-down.is-active { color: #190D04; }
+.vote-down.is-active .vote-num { background: rgba(255,255,255,0.22); color: inherit; }
+
+.vote-meter-wrap { flex: 1; min-width: 160px; }
+.vote-meter-head {
+  font-size: 12px;
+  color: var(--ink-secondary);
+  margin-bottom: 6px;
+  font-variant-numeric: tabular-nums;
+}
+.vote-track {
+  height: 7px;
+  border-radius: 99px;
+  background: var(--bg-subtle);
+  overflow: hidden;
+}
+.vote-fill {
+  height: 100%;
+  background: var(--accent-pcb);
+  border-radius: 99px;
+  transition: width 0.25s ease;
+}
+
+.vote-mini {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  padding: 0 5px;
+  border-radius: 3px;
+}
+.vote-mini.is-up { background: var(--accent-pcb-soft); color: var(--accent-pcb); font-weight: 600; }
+.vote-mini.is-dn { background: var(--accent-copper-soft); color: var(--accent-copper); font-weight: 600; }
+
+/* Community Comments Card */
+.comments-card {
+  margin-top: 18px;
+  padding: 18px 22px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-hair);
+  border-radius: var(--radius);
+}
+.comments-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+.comment-form {
+  padding: 12px;
+  border: 1px solid var(--border-hair);
+  border-radius: var(--radius);
+  background: var(--bg-canvas);
+  margin-bottom: 14px;
+}
+.comment-form-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+.comment-nick {
+  width: 210px;
+  height: 30px;
+  font-family: var(--font-sans);
+  font-size: 12.5px;
+}
+.stance-group {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.comment-textarea {
+  font-family: var(--font-sans);
+  font-size: 13px;
+  min-height: 74px;
+}
+.comment-form-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-top: 8px;
+}
+.comment-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.comment-item {
+  padding: 11px 2px;
+  border-bottom: 1px solid var(--border-hair);
+}
+.comment-item:last-child { border-bottom: 0; }
+.comment-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 7px;
+  margin-bottom: 5px;
+  font-size: 12px;
+}
+.comment-author { font-weight: 600; color: var(--ink-primary); }
+.stance-tag {
+  font-size: 11px;
+  padding: 0 6px;
+  border-radius: 3px;
+  background: var(--bg-subtle);
+  color: var(--ink-secondary);
+}
+.stance-good { background: var(--accent-pcb-soft); color: var(--accent-pcb); font-weight: 600; }
+.stance-warn { background: var(--accent-copper-soft); color: var(--accent-copper); font-weight: 600; }
+.comment-body {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.62;
+  color: var(--ink-primary);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.comment-empty {
+  padding: 20px 4px;
+  text-align: center;
+  font-size: 12.5px;
+  color: var(--ink-muted);
 }
 
 .saved-item {

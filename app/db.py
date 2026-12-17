@@ -147,6 +147,9 @@ def init_db() -> None:
             ("worth_stars", "INTEGER DEFAULT 0"),
             ("llm_model", "TEXT DEFAULT ''"),
             ("llm_error", "TEXT DEFAULT ''"),
+            ("worth_up", "INTEGER DEFAULT 0"),
+            ("worth_down", "INTEGER DEFAULT 0"),
+            ("comment_count", "INTEGER DEFAULT 0"),
         ]
         for col_name, col_def in migrations:
             if col_name not in existing_cols:
@@ -155,6 +158,35 @@ def init_db() -> None:
         conn.execute("CREATE INDEX IF NOT EXISTS idx_items_llm_status ON items(llm_status, published_ts DESC);")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_items_deal_type ON items(deal_type, published_ts DESC);")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_items_content_fetched ON items(content_fetched, published_ts DESC);")
+
+        # Community votes ("值" = 1 / "不值" = -1) with per-visitor uniqueness
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS item_votes (
+                item_id INTEGER NOT NULL,
+                voter_key TEXT NOT NULL,
+                vote INTEGER NOT NULL CHECK(vote IN (1, -1)),
+                updated_ts INTEGER NOT NULL,
+                PRIMARY KEY (item_id, voter_key)
+            );
+            """
+        )
+
+        # Community comments per item
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS item_comments (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                item_id INTEGER NOT NULL,
+                nickname TEXT NOT NULL,
+                stance TEXT DEFAULT '',
+                body TEXT NOT NULL,
+                ip_hash TEXT DEFAULT '',
+                created_ts INTEGER NOT NULL
+            );
+            """
+        )
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_comments_item ON item_comments(item_id, created_ts DESC);")
 
 
 def upsert_items(rows: list[dict[str, Any]]) -> int:
@@ -370,6 +402,9 @@ def query_items(
                    price_text, price_cny, price_note, mall, summary, tags_json,
                    hardware_json, deal_type, ai_summary, ai_verdict, worth_stars,
                    llm_status, llm_model,
+                   COALESCE(worth_up, 0) AS worth_up,
+                   COALESCE(worth_down, 0) AS worth_down,
+                   COALESCE(comment_count, 0) AS comment_count,
                    CASE WHEN LENGTH(COALESCE(content, '')) > 20 THEN 1 ELSE 0 END AS has_content,
                    image_url, author, replies, junk_score, published_ts, fetched_ts
             FROM items
@@ -396,6 +431,9 @@ def get_item_by_id(item_id: int) -> Optional[dict[str, Any]]:
                    price_text, price_cny, price_note, mall, summary, content, content_fetched,
                    tags_json, hardware_json, deal_type, ai_summary, ai_verdict, worth_stars,
                    llm_status, llm_model, llm_analyzed_ts,
+                   COALESCE(worth_up, 0) AS worth_up,
+                   COALESCE(worth_down, 0) AS worth_down,
+                   COALESCE(comment_count, 0) AS comment_count,
                    image_url, author, replies, junk_score, published_ts, fetched_ts
             FROM items
             WHERE id = ?
@@ -423,6 +461,135 @@ def get_related_items(category: str, exclude_id: int, limit: int = 6) -> list[di
             (category, exclude_id, limit),
         ).fetchall()
     return [dict(r) for r in rows]
+
+
+def get_user_vote(item_id: int, voter_key: str) -> int:
+    if not voter_key:
+        return 0
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT vote FROM item_votes WHERE item_id = ? AND voter_key = ?",
+            (item_id, voter_key),
+        ).fetchone()
+    return int(row["vote"]) if row else 0
+
+
+def cast_item_vote(item_id: int, voter_key: str, vote: int) -> dict[str, Any]:
+    """Toggle or set a visitor's vote (1 = 值, -1 = 不值). Clicking same vote cancels it."""
+    if vote not in (1, -1, 0):
+        raise ValueError("vote must be 1, -1, or 0")
+    now = int(time.time())
+    with get_conn() as conn:
+        exists = conn.execute("SELECT id FROM items WHERE id = ?", (item_id,)).fetchone()
+        if not exists:
+            raise LookupError("条目不存在")
+
+        prev = conn.execute(
+            "SELECT vote FROM item_votes WHERE item_id = ? AND voter_key = ?",
+            (item_id, voter_key),
+        ).fetchone()
+        prev_val = int(prev["vote"]) if prev else 0
+
+        new_vote = 0 if (vote == 0 or vote == prev_val) else vote
+        if new_vote == 0:
+            conn.execute("DELETE FROM item_votes WHERE item_id = ? AND voter_key = ?", (item_id, voter_key))
+        else:
+            conn.execute(
+                """
+                INSERT INTO item_votes (item_id, voter_key, vote, updated_ts)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(item_id, voter_key) DO UPDATE SET
+                    vote = excluded.vote,
+                    updated_ts = excluded.updated_ts
+                """,
+                (item_id, voter_key, new_vote, now),
+            )
+
+        up_cnt = conn.execute("SELECT COUNT(*) FROM item_votes WHERE item_id = ? AND vote = 1", (item_id,)).fetchone()[0]
+        dn_cnt = conn.execute("SELECT COUNT(*) FROM item_votes WHERE item_id = ? AND vote = -1", (item_id,)).fetchone()[0]
+        conn.execute(
+            "UPDATE items SET worth_up = ?, worth_down = ? WHERE id = ?",
+            (up_cnt, dn_cnt, item_id),
+        )
+
+    total = up_cnt + dn_cnt
+    pct = round(up_cnt * 100 / total) if total > 0 else 0
+    return {
+        "item_id": item_id,
+        "worth_up": up_cnt,
+        "worth_down": dn_cnt,
+        "total_votes": total,
+        "worth_pct": pct,
+        "my_vote": new_vote,
+    }
+
+
+def list_item_comments(item_id: int, limit: int = 100) -> list[dict[str, Any]]:
+    with get_conn() as conn:
+        rows = conn.execute(
+            """
+            SELECT id, item_id, nickname, stance, body, created_ts
+            FROM item_comments
+            WHERE item_id = ?
+            ORDER BY created_ts DESC, id DESC
+            LIMIT ?
+            """,
+            (item_id, limit),
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def add_item_comment(
+    item_id: int,
+    nickname: str,
+    body: str,
+    stance: str = "",
+    ip_hash: str = "",
+) -> dict[str, Any]:
+    clean_nick = (nickname or "").strip()[:24] or "热心垃圾佬"
+    clean_body = (body or "").strip()[:500]
+    if len(clean_body) < 2:
+        raise ValueError("评论内容至少 2 个字")
+    valid_stances = {"", "值！冲", "不值/避坑", "已上车", "围观"}
+    clean_stance = stance if stance in valid_stances else ""
+    now = int(time.time())
+
+    with get_conn() as conn:
+        exists = conn.execute("SELECT id FROM items WHERE id = ?", (item_id,)).fetchone()
+        if not exists:
+            raise LookupError("条目不存在")
+        cur = conn.execute(
+            """
+            INSERT INTO item_comments (item_id, nickname, stance, body, ip_hash, created_ts)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (item_id, clean_nick, clean_stance, clean_body, ip_hash, now),
+        )
+        cid = cur.lastrowid
+        cnt = conn.execute("SELECT COUNT(*) FROM item_comments WHERE item_id = ?", (item_id,)).fetchone()[0]
+        conn.execute("UPDATE items SET comment_count = ? WHERE id = ?", (cnt, item_id))
+
+    return {
+        "id": cid,
+        "item_id": item_id,
+        "nickname": clean_nick,
+        "stance": clean_stance,
+        "body": clean_body,
+        "created_ts": now,
+        "comment_count": cnt,
+    }
+
+
+def delete_item_comment(comment_id: int) -> Optional[int]:
+    with get_conn() as conn:
+        row = conn.execute("SELECT item_id FROM item_comments WHERE id = ?", (comment_id,)).fetchone()
+        if not row:
+            return None
+        item_id = row["item_id"]
+        conn.execute("DELETE FROM item_comments WHERE id = ?", (comment_id,))
+        cnt = conn.execute("SELECT COUNT(*) FROM item_comments WHERE item_id = ?", (item_id,)).fetchone()[0]
+        conn.execute("UPDATE items SET comment_count = ? WHERE id = ?", (cnt, item_id))
+    return cnt
 
 
 def get_items_needing_content(limit: int = 20, source_id: Optional[str] = None) -> list[dict[str, Any]]:

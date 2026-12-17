@@ -167,6 +167,12 @@
                 {% for tag in item.tags %}
                 <span class="hw-tag {% if tag == '百元白菜' %}hw-tag-hot{% endif %}">{{ tag }}</span>
                 {% endfor %}
+                {% if item.worth_up > 0 or item.worth_down > 0 %}
+                <span class="vote-mini {% if item.worth_up >= item.worth_down %}is-up{% else %}is-dn{% endif %}">值 {{ item.worth_up }}{% if item.worth_down > 0 %} / 不值 {{ item.worth_down }}{% endif %}</span>
+                {% endif %}
+                {% if item.comment_count > 0 %}
+                <span class="reply-stat">{{ item.comment_count }} 站内评</span>
+                {% endif %}
                 {% if item.replies > 0 %}
                 <span class="reply-stat">{{ item.replies }} 讨论</span>
                 {% endif %}

@@ -1,7 +1,9 @@
 import asyncio
 import hashlib
 import json
+import secrets
 import time
+from collections import defaultdict
 from contextlib import asynccontextmanager
 from typing import Any, Optional
 
@@ -37,13 +39,18 @@ from app.config import (
 )
 from app.crawlers import crawl_all_sources, enrich_missing_contents
 from app.db import (
+    add_item_comment,
+    cast_item_vote,
+    delete_item_comment,
     get_credential,
     get_item_by_id,
     get_llm_config,
     get_related_items,
     get_stats,
+    get_user_vote,
     init_db,
     list_credentials,
+    list_item_comments,
     query_items,
     save_credential,
     save_llm_config,
@@ -143,7 +150,25 @@ app.mount("/static", CachedStaticFiles(directory=str(STATIC_DIR)), name="static"
 templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
 templates.env.filters["reltime"] = _format_rel_time
 
-ASSET_VERSION = "20261217h"
+ASSET_VERSION = "20261217i"
+VISITOR_COOKIE_NAME = "binlog_vid"
+_comment_rate: dict[str, list[float]] = defaultdict(list)
+
+
+def _client_ip_hash(request: Request) -> str:
+    ip = (
+        request.headers.get("x-forwarded-for", "").split(",")[0].strip()
+        or (request.client.host if request.client else "unknown")
+    )
+    return hashlib.sha256(f"binlog:{ip}".encode("utf-8")).hexdigest()[:16]
+
+
+def _get_or_make_voter_key(request: Request) -> tuple[str, Optional[str]]:
+    vid = (request.cookies.get(VISITOR_COOKIE_NAME) or "").strip()
+    if len(vid) >= 16 and vid.isalnum():
+        return f"v:{vid[:32]}", None
+    new_vid = secrets.token_hex(12)
+    return f"v:{new_vid}", new_vid
 
 
 def _compute_etag(payload: Any) -> str:
@@ -203,7 +228,7 @@ async def index(
 
 @app.get("/item/{item_id}", response_class=HTMLResponse)
 async def item_detail_page(request: Request, item_id: int):
-    """Local SSR item detail page showing extracted structured fields, full body, and outbound link button."""
+    """Local SSR item detail page showing extracted structured fields, full body, worth votes, and comments."""
     item = get_item_by_id(item_id)
     if not item:
         raise HTTPException(status_code=404, detail="该情报条目不存在或已被清理")
@@ -212,6 +237,12 @@ async def item_detail_page(request: Request, item_id: int):
     body_paragraphs = [p.strip() for p in body_raw.split("\n\n") if p.strip()] if body_raw else []
     related = get_related_items(item["category"], item["id"], limit=6)
     goofish_kw = (item["hardware"][0] if item.get("hardware") else "") or item["title"][:22]
+
+    vid = (request.cookies.get(VISITOR_COOKIE_NAME) or "").strip()
+    my_vote = get_user_vote(item_id, f"v:{vid[:32]}") if (len(vid) >= 16 and vid.isalnum()) else 0
+    comments = list_item_comments(item_id, limit=100)
+    total_votes = int(item.get("worth_up") or 0) + int(item.get("worth_down") or 0)
+    worth_pct = round(int(item.get("worth_up") or 0) * 100 / total_votes) if total_votes > 0 else 0
 
     return templates.TemplateResponse(
         request=request,
@@ -223,9 +254,83 @@ async def item_detail_page(request: Request, item_id: int):
             "body_paragraphs": body_paragraphs,
             "related_items": related,
             "goofish_kw": goofish_kw,
+            "my_vote": my_vote,
+            "total_votes": total_votes,
+            "worth_pct": worth_pct,
+            "comments": comments,
+            "is_admin": is_admin_request(request),
         },
-        headers={"Cache-Control": "public, max-age=30"},
+        headers={"Cache-Control": "no-store"},
     )
+
+
+@app.post("/api/items/{item_id}/vote")
+async def api_item_vote(request: Request, item_id: int, payload: dict[str, Any] = Body(...)):
+    vote = int(payload.get("vote") or 0)
+    voter_key, new_vid = _get_or_make_voter_key(request)
+    try:
+        result = cast_item_vote(item_id, voter_key, vote)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    _invalidate_cache()
+    resp = JSONResponse(content={"ok": True, **result})
+    if new_vid:
+        is_https = request.url.scheme == "https" or request.headers.get("x-forwarded-proto") == "https"
+        resp.set_cookie(
+            key=VISITOR_COOKIE_NAME,
+            value=new_vid,
+            max_age=365 * 86400,
+            httponly=True,
+            samesite="lax",
+            secure=is_https,
+            path="/",
+        )
+    return resp
+
+
+@app.get("/api/items/{item_id}/comments")
+async def api_item_comments(request: Request, item_id: int):
+    comments = list_item_comments(item_id, limit=100)
+    for c in comments:
+        c["rel_time"] = _format_rel_time(c["created_ts"])
+    return {"comments": comments, "is_admin": is_admin_request(request)}
+
+
+@app.post("/api/items/{item_id}/comments")
+async def api_add_comment(request: Request, item_id: int, payload: dict[str, Any] = Body(...)):
+    ip_h = _client_ip_hash(request)
+    now = time.time()
+    recent = [t for t in _comment_rate[ip_h] if now - t < 60.0]
+    _comment_rate[ip_h] = recent
+    if len(recent) >= 5:
+        raise HTTPException(status_code=429, detail="发言太快啦，请 1 分钟后再试")
+
+    nickname = str(payload.get("nickname") or "")
+    stance = str(payload.get("stance") or "")
+    body = str(payload.get("body") or "")
+    try:
+        created = add_item_comment(item_id, nickname=nickname, body=body, stance=stance, ip_hash=ip_h)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    _comment_rate[ip_h].append(now)
+    _invalidate_cache()
+    created["rel_time"] = "刚刚"
+    return JSONResponse(status_code=201, content={"ok": True, "comment": created})
+
+
+@app.delete("/api/admin/comments/{comment_id}", dependencies=[Depends(require_admin)])
+async def api_admin_delete_comment(comment_id: int):
+    cnt = delete_item_comment(comment_id)
+    if cnt is None:
+        raise HTTPException(status_code=404, detail="评论不存在")
+    _invalidate_cache()
+    return {"ok": True, "comment_count": cnt}
 
 
 @app.get("/api/items")

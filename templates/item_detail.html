@@ -90,6 +90,34 @@
         </div>
       </header>
 
+      <!-- Worth / Not Worth Community Vote Meter -->
+      <section class="vote-box" aria-label="值不值投票">
+        <div class="vote-left">
+          <button type="button" class="vote-btn vote-up {% if my_vote == 1 %}is-active{% endif %}" id="btnVoteUp" data-vote="1">
+            <span class="vote-label">值</span>
+            <span class="vote-num" id="voteUpNum">{{ item.worth_up }}</span>
+          </button>
+          <button type="button" class="vote-btn vote-down {% if my_vote == -1 %}is-active{% endif %}" id="btnVoteDown" data-vote="-1">
+            <span class="vote-label">不值</span>
+            <span class="vote-num" id="voteDownNum">{{ item.worth_down }}</span>
+          </button>
+        </div>
+        <div class="vote-meter-wrap">
+          <div class="vote-meter-head">
+            <span id="voteSummaryText">
+              {% if total_votes > 0 %}
+                <strong>{{ worth_pct }}%</strong> 垃圾佬觉得值 · 共 {{ total_votes }} 票
+              {% else %}
+                还没有人表态，来投出第一票（值 / 不值）
+              {% endif %}
+            </span>
+          </div>
+          <div class="vote-track" aria-hidden="true">
+            <div class="vote-fill" id="voteFill" style="width:{% if total_votes > 0 %}{{ worth_pct }}{% else %}0{% endif %}%"></div>
+          </div>
+        </div>
+      </section>
+
       <!-- AI Report Callout (if LLM analyzed) -->
       {% if item.llm_status == 'done' %}
       <section class="ai-report-box" style="margin:0 0 18px">
@@ -206,6 +234,59 @@
       </footer>
     </article>
 
+    <!-- Community Comments Section -->
+    <section class="comments-card" id="commentsSection" aria-label="垃圾佬评论区">
+      <div class="comments-head">
+        <h2 class="detail-sec-title" style="margin:0">垃圾佬评论区 · <span id="commentCountNum">{{ comments|length }}</span> 条</h2>
+        <span class="spec-muted" style="font-size:11.5px">分享实测功耗、暗病避坑、刷机经验或二手行情</span>
+      </div>
+
+      <form class="comment-form" id="commentForm">
+        <div class="comment-form-top">
+          <input class="cred-input comment-nick" id="commentNick" type="text" maxlength="24" placeholder="昵称（默认：热心垃圾佬）">
+          <div class="stance-group" id="stanceGroup" role="group" aria-label="选择立场标签">
+            <button type="button" class="chip is-active" data-stance="">围观</button>
+            <button type="button" class="chip" data-stance="值！冲">值！冲</button>
+            <button type="button" class="chip" data-stance="不值/避坑">不值/避坑</button>
+            <button type="button" class="chip" data-stance="已上车">已上车</button>
+          </div>
+        </div>
+        <textarea
+          class="cred-textarea comment-textarea"
+          id="commentBody"
+          maxlength="500"
+          placeholder="说说这个价格香不香、配置有没有暗病、能不能刷 OpenWrt 或黑群晖…（Ctrl/Cmd + Enter 快捷发布）"
+          required
+        ></textarea>
+        <div class="comment-form-foot">
+          <span class="spec-muted" id="commentCharHint" style="font-size:11.5px">0 / 500</span>
+          <button type="submit" class="btn btn-primary" id="commentSubmitBtn">发表评论</button>
+        </div>
+      </form>
+
+      <ul class="comment-list" id="commentList">
+        {% if comments %}
+          {% for c in comments %}
+          <li class="comment-item" data-comment-id="{{ c.id }}">
+            <div class="comment-meta">
+              <span class="comment-author">{{ c.nickname }}</span>
+              {% if c.stance %}
+              <span class="stance-tag {% if c.stance == '值！冲' or c.stance == '已上车' %}stance-good{% elif c.stance == '不值/避坑' %}stance-warn{% endif %}">{{ c.stance }}</span>
+              {% endif %}
+              <time class="rel-time">{{ c.created_ts | reltime }}</time>
+              {% if is_admin %}
+              <button type="button" class="expand-btn comment-del-btn" data-del-comment="{{ c.id }}" style="margin-left:auto;color:var(--accent-copper)">删除</button>
+              {% endif %}
+            </div>
+            <p class="comment-body">{{ c.body }}</p>
+          </li>
+          {% endfor %}
+        {% else %}
+          <li class="comment-empty" id="commentEmpty">暂无评论，欢迎抢沙发聊两句行情或避坑经验。</li>
+        {% endif %}
+      </ul>
+    </section>
+
     {% if related_items %}
     <section class="related-section">
       <h2 class="detail-sec-title" style="margin-bottom:8px">同分区近期情报 · {{ cat_info.label }}</h2>
@@ -287,6 +368,152 @@
         const next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
         document.documentElement.dataset.theme = next;
         localStorage.setItem('binlog-theme', next);
+      });
+
+      // --- Worth / Not-Worth Voting ---
+      const btnUp = document.getElementById('btnVoteUp');
+      const btnDown = document.getElementById('btnVoteDown');
+      const upNum = document.getElementById('voteUpNum');
+      const downNum = document.getElementById('voteDownNum');
+      const voteFill = document.getElementById('voteFill');
+      const voteSummary = document.getElementById('voteSummaryText');
+
+      async function sendVote(voteVal) {
+        btnUp.disabled = true;
+        btnDown.disabled = true;
+        try {
+          const res = await fetch(`/api/items/${itemData.id}/vote`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ vote: voteVal })
+          });
+          const data = await res.json();
+          if (!res.ok) {
+            showToast(data.detail || '投票失败');
+            return;
+          }
+          upNum.textContent = String(data.worth_up);
+          downNum.textContent = String(data.worth_down);
+          btnUp.classList.toggle('is-active', data.my_vote === 1);
+          btnDown.classList.toggle('is-active', data.my_vote === -1);
+          voteFill.style.width = data.total_votes > 0 ? `${data.worth_pct}%` : '0%';
+          voteSummary.innerHTML = data.total_votes > 0
+            ? `<strong>${data.worth_pct}%</strong> 垃圾佬觉得值 · 共 ${data.total_votes} 票`
+            : '还没有人表态，来投出第一票（值 / 不值）';
+          showToast(data.my_vote === 1 ? '已表态：值！' : data.my_vote === -1 ? '已表态：不值' : '已取消表态');
+        } catch {
+          showToast('网络异常，投票未提交');
+        } finally {
+          btnUp.disabled = false;
+          btnDown.disabled = false;
+        }
+      }
+      btnUp.addEventListener('click', () => sendVote(1));
+      btnDown.addEventListener('click', () => sendVote(-1));
+
+      // --- Comments ---
+      const IS_ADMIN = {{ is_admin | tojson }};
+      const NICK_KEY = 'binlog-nick';
+      const commentForm = document.getElementById('commentForm');
+      const commentNick = document.getElementById('commentNick');
+      const commentBody = document.getElementById('commentBody');
+      const commentCharHint = document.getElementById('commentCharHint');
+      const commentSubmitBtn = document.getElementById('commentSubmitBtn');
+      const commentList = document.getElementById('commentList');
+      const commentCountNum = document.getElementById('commentCountNum');
+      const stanceGroup = document.getElementById('stanceGroup');
+      let selectedStance = '';
+
+      commentNick.value = localStorage.getItem(NICK_KEY) || '';
+      stanceGroup.addEventListener('click', (e) => {
+        const btn = e.target.closest('[data-stance]');
+        if (!btn) return;
+        stanceGroup.querySelectorAll('.chip').forEach((b) => b.classList.remove('is-active'));
+        btn.classList.add('is-active');
+        selectedStance = btn.dataset.stance || '';
+      });
+
+      commentBody.addEventListener('input', () => {
+        commentCharHint.textContent = `${commentBody.value.length} / 500`;
+      });
+      commentBody.addEventListener('keydown', (e) => {
+        if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+          e.preventDefault();
+          commentForm.requestSubmit();
+        }
+      });
+
+      function escHtml(s) {
+        return String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+      }
+
+      function renderCommentLi(c) {
+        const stCls = (c.stance === '值！冲' || c.stance === '已上车') ? 'stance-good' : (c.stance === '不值/避坑' ? 'stance-warn' : '');
+        const stHtml = c.stance ? `<span class="stance-tag ${stCls}">${escHtml(c.stance)}</span>` : '';
+        const delHtml = IS_ADMIN ? `<button type="button" class="expand-btn comment-del-btn" data-del-comment="${c.id}" style="margin-left:auto;color:var(--accent-copper)">删除</button>` : '';
+        return `
+          <li class="comment-item" data-comment-id="${c.id}">
+            <div class="comment-meta">
+              <span class="comment-author">${escHtml(c.nickname)}</span>
+              ${stHtml}
+              <time class="rel-time">${escHtml(c.rel_time || '刚刚')}</time>
+              ${delHtml}
+            </div>
+            <p class="comment-body">${escHtml(c.body)}</p>
+          </li>`;
+      }
+
+      commentForm.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const body = commentBody.value.trim();
+        if (body.length < 2) {
+          showToast('评论至少写 2 个字哦');
+          return;
+        }
+        const nick = commentNick.value.trim();
+        if (nick) localStorage.setItem(NICK_KEY, nick);
+        commentSubmitBtn.disabled = true;
+        commentSubmitBtn.textContent = '发布中...';
+        try {
+          const res = await fetch(`/api/items/${itemData.id}/comments`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ nickname: nick, stance: selectedStance, body })
+          });
+          const data = await res.json();
+          if (!res.ok) {
+            showToast(data.detail || '发布失败');
+            return;
+          }
+          const empty = document.getElementById('commentEmpty');
+          if (empty) empty.remove();
+          commentList.insertAdjacentHTML('afterbegin', renderCommentLi(data.comment));
+          commentCountNum.textContent = String(data.comment.comment_count);
+          commentBody.value = '';
+          commentCharHint.textContent = '0 / 500';
+          showToast('评论已发布');
+        } catch {
+          showToast('网络异常，评论未发送');
+        } finally {
+          commentSubmitBtn.disabled = false;
+          commentSubmitBtn.textContent = '发表评论';
+        }
+      });
+
+      commentList.addEventListener('click', async (e) => {
+        const delBtn = e.target.closest('[data-del-comment]');
+        if (!delBtn) return;
+        const cid = delBtn.dataset.delComment;
+        const res = await fetch(`/api/admin/comments/${cid}`, { method: 'DELETE' });
+        if (res.ok) {
+          const d = await res.json();
+          const li = delBtn.closest('.comment-item');
+          if (li) li.remove();
+          commentCountNum.textContent = String(d.comment_count);
+          showToast('评论已删除');
+        } else {
+          showToast('删除失败（需管理员登录）');
+        }
       });
     })();
   </script>
