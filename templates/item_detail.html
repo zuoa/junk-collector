@@ -274,9 +274,21 @@
       <!-- Full Crawled Content -->
       <section class="detail-body-sec">
         <h2 class="detail-sec-title">采集正文内容</h2>
-        {% if item.image_url %}
-        <div class="detail-cover">
-          <img src="{{ item.image_url }}" alt="{{ item.title }}" loading="lazy" decoding="async" referrerpolicy="no-referrer">
+        {% set gallery_imgs = item.images if item.images else ([item.image_url] if item.image_url else []) %}
+        {% if gallery_imgs %}
+        <div class="detail-gallery-wrap">
+          <div class="detail-gallery-head">
+            <span>实拍 / 配图 · 共 {{ gallery_imgs|length }} 张</span>
+            <span class="spec-muted">点击图片可放大预览{% if gallery_imgs|length > 1 %}（支持 ← / → 方向键切图）{% endif %}</span>
+          </div>
+          <div class="detail-gallery {% if gallery_imgs|length == 1 %}is-single{% endif %}" id="detailGallery">
+            {% for img_src in gallery_imgs %}
+            <button type="button" class="gallery-tile" data-lightbox-idx="{{ loop.index0 }}" title="点击放大查看第 {{ loop.index }} 张图">
+              <img src="{{ img_src }}" alt="{{ item.title }} 图{{ loop.index }}" loading="lazy" decoding="async" referrerpolicy="no-referrer">
+              <span class="gallery-zoom-badge">放大</span>
+            </button>
+            {% endfor %}
+          </div>
         </div>
         {% endif %}
         <div class="reader-body detail-prose">
@@ -377,6 +389,23 @@
     {% endif %}
   </main>
 
+  <!-- Image Lightbox Modal -->
+  <div class="img-lightbox" id="imgLightbox" role="dialog" aria-modal="true" aria-label="图片放大预览" hidden>
+    <div class="lb-topbar">
+      <span class="lb-counter" id="lbCounter">1 / 1</span>
+      <div class="lb-actions">
+        <a class="lb-btn" id="lbOrigLink" href="#" target="_blank" rel="noopener noreferrer">原图 ↗</a>
+        <button type="button" class="lb-btn" id="lbZoomBtn" title="切换 100% 原始尺寸">1:1 放大</button>
+        <button type="button" class="lb-btn lb-close" id="lbCloseBtn" aria-label="关闭预览">✕</button>
+      </div>
+    </div>
+    <button type="button" class="lb-nav lb-prev" id="lbPrevBtn" aria-label="上一张" hidden>‹</button>
+    <div class="lb-stage" id="lbStage">
+      <img class="lb-img" id="lbImg" src="" alt="放大预览" referrerpolicy="no-referrer">
+    </div>
+    <button type="button" class="lb-nav lb-next" id="lbNextBtn" aria-label="下一张" hidden>›</button>
+  </div>
+
   <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
 
   <script>
@@ -434,6 +463,79 @@
         const next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
         document.documentElement.dataset.theme = next;
         localStorage.setItem('binlog-theme', next);
+      });
+
+      // --- Multi-Image Lightbox (Click to Zoom + Prev/Next + Keyboard) ---
+      const galleryImgs = {{ (item.images if item.images else ([item.image_url] if item.image_url else [])) | tojson }};
+      const galleryEl = document.getElementById('detailGallery');
+      const lb = document.getElementById('imgLightbox');
+      const lbImg = document.getElementById('lbImg');
+      const lbStage = document.getElementById('lbStage');
+      const lbCounter = document.getElementById('lbCounter');
+      const lbOrigLink = document.getElementById('lbOrigLink');
+      const lbZoomBtn = document.getElementById('lbZoomBtn');
+      const lbCloseBtn = document.getElementById('lbCloseBtn');
+      const lbPrevBtn = document.getElementById('lbPrevBtn');
+      const lbNextBtn = document.getElementById('lbNextBtn');
+      let lbIdx = 0;
+
+      function renderLightbox() {
+        const src = galleryImgs[lbIdx] || '';
+        lbImg.src = src;
+        lbImg.classList.remove('is-zoomed');
+        lbZoomBtn.textContent = '1:1 放大';
+        lbOrigLink.href = src;
+        lbCounter.textContent = `${lbIdx + 1} / ${galleryImgs.length}`;
+        const multi = galleryImgs.length > 1;
+        lbPrevBtn.hidden = !multi;
+        lbNextBtn.hidden = !multi;
+      }
+      function openLightbox(idx) {
+        if (!galleryImgs.length) return;
+        lbIdx = Math.max(0, Math.min(galleryImgs.length - 1, idx));
+        renderLightbox();
+        lb.hidden = false;
+        document.body.style.overflow = 'hidden';
+      }
+      function closeLightbox() {
+        lb.hidden = true;
+        document.body.style.overflow = '';
+      }
+      function toggleZoom() {
+        const zoomed = lbImg.classList.toggle('is-zoomed');
+        lbZoomBtn.textContent = zoomed ? '适应屏幕' : '1:1 放大';
+      }
+      if (galleryEl) {
+        galleryEl.addEventListener('click', (e) => {
+          const tile = e.target.closest('[data-lightbox-idx]');
+          if (!tile) return;
+          openLightbox(Number(tile.dataset.lightboxIdx) || 0);
+        });
+      }
+      lbCloseBtn.addEventListener('click', closeLightbox);
+      lbZoomBtn.addEventListener('click', toggleZoom);
+      lbImg.addEventListener('click', (e) => { e.stopPropagation(); toggleZoom(); });
+      lbStage.addEventListener('click', (e) => { if (e.target === lbStage) closeLightbox(); });
+      lbPrevBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        lbIdx = (lbIdx - 1 + galleryImgs.length) % galleryImgs.length;
+        renderLightbox();
+      });
+      lbNextBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        lbIdx = (lbIdx + 1) % galleryImgs.length;
+        renderLightbox();
+      });
+      document.addEventListener('keydown', (e) => {
+        if (lb.hidden) return;
+        if (e.key === 'Escape') { closeLightbox(); }
+        else if (e.key === 'ArrowLeft' && galleryImgs.length > 1) {
+          lbIdx = (lbIdx - 1 + galleryImgs.length) % galleryImgs.length;
+          renderLightbox();
+        } else if (e.key === 'ArrowRight' && galleryImgs.length > 1) {
+          lbIdx = (lbIdx + 1) % galleryImgs.length;
+          renderLightbox();
+        }
       });
 
       // --- Worth / Not-Worth Voting ---

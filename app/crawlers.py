@@ -111,6 +111,94 @@ def _parse_smzdm_time(date_str: str, timesort: str = "") -> int:
     return int(time.time())
 
 
+_IMG_NOISE_TOKENS = (
+    "none.gif", "spacer", "smilies", "smiley", "/emoji", "emoticon", "avatar", "uc_server",
+    "/icons/", "icon_", "qrcode", "wechat_qr", "1x1", "pixel.gif", "loading.gif", "placeholder",
+    "static/image/common/", "static/image/filetype/", "static/image/smiley/", "data:image/",
+    "gravatar.com/avatar", "badge", "logo", "btn_", "button_",
+)
+_INLINE_IMG_URL_RE = re.compile(
+    r"https?://[^\s\"'<>()\[\]]+\.(?:jpg|jpeg|png|webp|gif)(?:\?[^\s\"'<>()\[\]]*)?",
+    re.I,
+)
+
+
+def _clean_img_url(raw: str, base_url: str = "") -> str:
+    u = (raw or "").strip()
+    if not u:
+        return ""
+    if u.startswith("//"):
+        u = "https:" + u
+    elif base_url and not u.startswith(("http://", "https://", "data:")):
+        u = urljoin(base_url, u)
+    if not u.startswith(("http://", "https://")):
+        return ""
+    low = u.lower()
+    if any(tok in low for tok in _IMG_NOISE_TOKENS):
+        return ""
+    return u
+
+
+def _extract_images_from_html(html_or_tag: Any, base_url: str = "", limit: int = 12) -> list[str]:
+    if not html_or_tag:
+        return []
+    soup = html_or_tag if isinstance(html_or_tag, BeautifulSoup) or hasattr(html_or_tag, "find_all") else BeautifulSoup(str(html_or_tag), "html.parser")
+    out: list[str] = []
+    seen: set[str] = set()
+    for img in soup.find_all("img"):
+        # Skip tiny icons declared explicitly in width/height attrs
+        try:
+            w = int(str(img.get("width") or "0").rstrip("px"))
+            h = int(str(img.get("height") or "0").rstrip("px"))
+            if (0 < w < 48) or (0 < h < 48):
+                continue
+        except ValueError:
+            pass
+        cand = ""
+        for attr in ("zoomfile", "data-original", "data-actualsrc", "data-src", "file", "src"):
+            val = img.get(attr)
+            if val:
+                cleaned = _clean_img_url(str(val), base_url=base_url)
+                if cleaned:
+                    cand = cleaned
+                    break
+        if cand and cand not in seen:
+            seen.add(cand)
+            out.append(cand)
+        if len(out) >= limit:
+            break
+    return out
+
+
+def _extract_images_from_text(text: str, limit: int = 12) -> list[str]:
+    if not text:
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for m in _INLINE_IMG_URL_RE.finditer(text):
+        cleaned = _clean_img_url(m.group(0))
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            out.append(cleaned)
+        if len(out) >= limit:
+            break
+    return out
+
+
+def _dedup_images(*groups: list[str], limit: int = 12) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for g in groups:
+        for u in g or []:
+            c = _clean_img_url(u)
+            if c and c not in seen:
+                seen.add(c)
+                out.append(c)
+            if len(out) >= limit:
+                return out
+    return out
+
+
 def _build_item(
     *,
     source_id: str,
@@ -122,6 +210,7 @@ def _build_item(
     price_hint: str = "",
     mall: str = "",
     image_url: str = "",
+    images: list[str] | None = None,
     author: str = "",
     replies: int = 0,
     published_ts: int = 0,
@@ -139,6 +228,9 @@ def _build_item(
     tags = extract_tags(title_clean, summary_clean, mall=mall, price_cny=price_cny)
     junk_score = compute_junk_score(source_id, title_clean, price_cny, tags, replies=replies)
 
+    merged_imgs = _dedup_images([image_url] if image_url else [], images or [], limit=12)
+    primary_img = image_url.strip() or (merged_imgs[0] if merged_imgs else "")
+
     return {
         "title": title_clean,
         "url": url.strip(),
@@ -152,7 +244,8 @@ def _build_item(
         "content": body_clean,
         "content_fetched": content_fetched or (len(body_clean) >= 120),
         "tags": tags,
-        "image_url": image_url.strip(),
+        "image_url": primary_img,
+        "images": merged_imgs,
         "author": author.strip(),
         "replies": replies,
         "junk_score": junk_score,
@@ -236,15 +329,20 @@ async def fetch_rss_source(
         author = entry.get("author") or ""
         pub_ts = _parse_feed_ts(entry)
 
-        # Extract thumbnail if present in media_content or enclosure
-        img_url = ""
-        if entry.get("media_thumbnail"):
-            img_url = entry["media_thumbnail"][0].get("url", "")
-        elif entry.get("enclosures"):
-            for enc in entry["enclosures"]:
-                if "image" in (enc.get("type") or ""):
-                    img_url = enc.get("href", "")
-                    break
+        # Extract ALL images from RSS media, enclosures, and full HTML body
+        rss_imgs: list[str] = []
+        for mt in entry.get("media_thumbnail") or []:
+            if isinstance(mt, dict) and mt.get("url"):
+                rss_imgs.append(str(mt["url"]))
+        for mc in entry.get("media_content") or []:
+            if isinstance(mc, dict) and mc.get("url") and ("image" in (mc.get("type") or "") or mc.get("medium") == "image"):
+                rss_imgs.append(str(mc["url"]))
+        for enc in entry.get("enclosures") or []:
+            if isinstance(enc, dict) and "image" in (enc.get("type") or "") and enc.get("href"):
+                rss_imgs.append(str(enc["href"]))
+        html_imgs = _extract_images_from_html(f"{raw_content}\n{summary}", base_url=link, limit=12)
+        all_imgs = _dedup_images(rss_imgs, html_imgs, limit=12)
+        img_url = all_imgs[0] if all_imgs else ""
 
         item = _build_item(
             source_id=source_id,
@@ -255,6 +353,7 @@ async def fetch_rss_source(
             content_fetched=bool(len(_clean_body(full_body)) >= 40),
             author=author,
             image_url=img_url,
+            images=all_imgs,
             published_ts=pub_ts,
         )
         if item:
@@ -283,6 +382,12 @@ async def fetch_v2ex_nodes(
             node_title = (topic.get("node") or {}).get("title") or node
             member = (topic.get("member") or {}).get("username") or ""
             raw_body = topic.get("content") or ""
+            rendered = topic.get("content_rendered") or ""
+            v2_imgs = _dedup_images(
+                _extract_images_from_html(rendered, base_url="https://www.v2ex.com/", limit=12),
+                _extract_images_from_text(raw_body, limit=12),
+                limit=12,
+            )
             item = _build_item(
                 source_id=source_id,
                 title=topic.get("title") or "",
@@ -291,6 +396,8 @@ async def fetch_v2ex_nodes(
                 content=raw_body,
                 content_fetched=True,
                 mall=node_title if source_id == "v2ex_hardware" else "",
+                image_url=v2_imgs[0] if v2_imgs else "",
+                images=v2_imgs,
                 author=member,
                 replies=int(topic.get("replies") or 0),
                 published_ts=int(topic.get("created") or time.time()),
@@ -611,13 +718,16 @@ async def _fetch_tieba_bars(
             is_top = bool(t.get("is_top"))
             pub_ts = int(t.get("create_time") or now) if is_top else int(t.get("last_time_int") or t.get("create_time") or (now - idx * 60))
 
-            img_url = ""
+            tieba_imgs: list[str] = []
             media = t.get("media") or []
             if isinstance(media, list):
                 for m in media:
-                    if isinstance(m, dict) and (m.get("big_pic") or m.get("src_pic")):
-                        img_url = m.get("src_pic") or m.get("big_pic") or ""
-                        break
+                    if isinstance(m, dict):
+                        pic = m.get("big_pic") or m.get("origin_pic") or m.get("src_pic") or ""
+                        if pic:
+                            tieba_imgs.append(str(pic))
+            tieba_imgs = _dedup_images(tieba_imgs, limit=12)
+            img_url = tieba_imgs[0] if tieba_imgs else ""
 
             item = _build_item(
                 source_id=source_id,
@@ -626,6 +736,7 @@ async def _fetch_tieba_bars(
                 summary=summary,
                 mall=f"{bar}吧",
                 image_url=img_url,
+                images=tieba_imgs,
                 author=author,
                 replies=replies,
                 published_ts=pub_ts,
@@ -871,6 +982,7 @@ async def fetch_retro_revival(client: httpx.AsyncClient) -> tuple[int, list[dict
                     raw_html = e.get("summary") or e.get("description") or ""
                 full_body = _clean_body(raw_html, 4000)
                 summary = _clean_text(raw_html, 260) or f"{label} · 老设备/拆机复活"
+                rev_imgs = _extract_images_from_html(raw_html, base_url=link, limit=12)
                 pub_ts = _parse_feed_ts(e)
                 item = _build_item(
                     source_id="retro_revival",
@@ -880,6 +992,8 @@ async def fetch_retro_revival(client: httpx.AsyncClient) -> tuple[int, list[dict
                     content=full_body,
                     content_fetched=len(full_body) >= 120,
                     mall=label,
+                    image_url=rev_imgs[0] if rev_imgs else "",
+                    images=rev_imgs,
                     author=e.get("author") or label,
                     published_ts=pub_ts,
                 )
@@ -1211,127 +1325,149 @@ async def fetch_bilibili_subtitle_body(client: httpx.AsyncClient, url: str) -> t
     return full_text, {"has_subtitle": bool(subtitle_text), "logged_in": logged_in, "subtitle_doc": subtitle_doc}
 
 
-async def fetch_item_detail_body(client: httpx.AsyncClient, item: dict[str, Any]) -> str:
-    """Fetch full post/deal/subtitle body for detail-capable sources (Bilibili, Tieba, Enshan, SMZDM, Chiphell)."""
+def _extract_discuz_body_and_images(soup: BeautifulSoup, base_url: str) -> tuple[str, list[str]]:
+    """Extract clean text AND all post/attachment images (including zoomfile/file inside ignore_js_op & .pattl)."""
+    tf = soup.select_one("td.t_f")
+    if not tf:
+        return "", []
+    # Collect images from post body + sibling attachment gallery (.pattl) BEFORE stripping ignore_js_op
+    post_imgs = _extract_images_from_html(tf, base_url=base_url, limit=12)
+    post_box = tf.find_parent(class_="pcb") or tf.find_parent("table")
+    pattl = post_box.select_one(".pattl") if post_box else None
+    attach_imgs = _extract_images_from_html(pattl, base_url=base_url, limit=12) if pattl else []
+    all_imgs = _dedup_images(post_imgs, attach_imgs, limit=12)
+
+    for junk in tf.select("i.pstatus, .quote, .jammer, script, style, ignore_js_op"):
+        junk.decompose()
+    return _clean_body(str(tf), 4000), all_imgs
+
+
+async def fetch_item_detail(client: httpx.AsyncClient, item: dict[str, Any]) -> tuple[str, list[str]]:
+    """Fetch full post/deal/subtitle body AND all content images for detail-capable sources."""
     sid = item.get("source_id", "")
     url = item.get("url", "")
     if not url:
-        return ""
+        return "", []
 
     try:
         if sid in ("bilibili_junk", "bilibili_retro"):
             body, _meta = await fetch_bilibili_subtitle_body(client, url)
-            return body
+            return body, []
 
         if sid in ("tieba_tuba", "tieba_junk_bars"):
             m = re.search(r"/p/(\d+)", url)
             if not m:
-                return ""
+                return "", []
             tid = m.group(1)
             cred = get_credential("tieba_tuba")
             if sid == "tieba_tuba" and not cred.get("cookie"):
-                return ""
+                return "", []
             hdrs = _build_cred_headers(cred, referer="https://tieba.baidu.com/")
             r = await client.get(f"https://tieba.baidu.com/mg/p/getPbData?kz={tid}&rn=6&pn=1", headers=hdrs, timeout=14.0)
             if r.status_code != 200:
-                return ""
+                return "", []
             posts = ((r.json().get("data") or {}).get("post_list")) or []
             chunks: list[str] = []
+            pb_imgs: list[str] = []
             for idx, p in enumerate(posts[:3]):
                 parts = []
                 for seg in p.get("content") or []:
-                    if isinstance(seg, dict) and seg.get("text"):
+                    if not isinstance(seg, dict):
+                        continue
+                    if seg.get("text"):
                         t_seg = re.sub(r"image_emoticon\d+", "", str(seg["text"]))
                         t_seg = _clean_body(t_seg, 1500)
                         if t_seg:
                             parts.append(t_seg)
+                    # Capture OP's images (type=3 or origin_src/big_cdn_src/cdn_src/src)
+                    if idx == 0:
+                        pic = seg.get("origin_src") or seg.get("big_cdn_src") or seg.get("cdn_src") or (seg.get("src") if str(seg.get("type")) == "3" else "")
+                        if pic:
+                            pb_imgs.append(str(pic))
                 txt = " ".join(x for x in parts if x).strip()
                 if txt:
                     prefix = "" if idx == 0 else f"【热评{idx}】"
                     chunks.append(prefix + txt)
-            return "\n\n".join(chunks)[:4000]
+            return "\n\n".join(chunks)[:4000], _dedup_images(pb_imgs, limit=12)
 
         if sid in ("lajilao_top", "fnnas_hardware"):
-            ref = "https://lajilao.top/forum.php" if sid == "lajilao_top" else "https://club.fnnas.com/forum.php"
-            r = await client.get(url, headers={**HTTP_HEADERS, "Referer": ref}, timeout=14.0)
+            base = "https://lajilao.top/" if sid == "lajilao_top" else "https://club.fnnas.com/"
+            r = await client.get(url, headers={**HTTP_HEADERS, "Referer": base + "forum.php"}, timeout=14.0)
             if r.status_code != 200:
-                return ""
+                return "", []
             soup = BeautifulSoup(r.text, "html.parser")
-            tf = soup.select_one("td.t_f")
-            if not tf:
-                return ""
-            for junk in tf.select("i.pstatus, .quote, .jammer, script, style, ignore_js_op"):
-                junk.decompose()
-            return _clean_body(str(tf), 4000)
+            return _extract_discuz_body_and_images(soup, base_url=base)
 
         if sid == "koolcenter":
             m = re.search(r"/t/topic/(\d+)", url)
             if not m:
-                return ""
+                return "", []
             r = await client.get(
                 f"https://www.koolcenter.com/t/{m.group(1)}.json",
                 headers={**HTTP_HEADERS, "Accept": "application/json"},
                 timeout=14.0,
             )
             if r.status_code != 200:
-                return ""
+                return "", []
             posts = ((r.json().get("post_stream") or {}).get("posts")) or []
             if not posts:
-                return ""
-            return _clean_body(posts[0].get("cooked") or "", 4000)
+                return "", []
+            cooked = posts[0].get("cooked") or ""
+            imgs = _extract_images_from_html(cooked, base_url="https://www.koolcenter.com/", limit=12)
+            return _clean_body(cooked, 4000), imgs
 
         if sid == "right_enshan":
             cred = get_credential("right_enshan")
             hdrs = _build_cred_headers(cred, referer="https://www.right.com.cn/forum/forum.php")
             r = await client.get(url, headers=hdrs, timeout=14.0)
             if r.status_code != 200:
-                return ""
+                return "", []
             soup = BeautifulSoup(r.text, "html.parser")
-            tf = soup.select_one("td.t_f")
-            if not tf:
-                return ""
-            for junk in tf.select("i.pstatus, .quote, .jammer, script, style, ignore_js_op"):
-                junk.decompose()
-            return _clean_body(str(tf), 4000)
+            return _extract_discuz_body_and_images(soup, base_url="https://www.right.com.cn/forum/")
 
         if sid == "chiphell":
             cred = get_credential("chiphell")
             if not cred.get("cookie"):
-                return ""
+                return "", []
             hdrs = _build_cred_headers(cred, referer="https://www.chiphell.com/")
             r = await client.get(url, headers=hdrs, timeout=14.0)
             if r.status_code != 200 or len(r.text) < 10000:
-                return ""
+                return "", []
             soup = BeautifulSoup(r.text, "html.parser")
-            tf = soup.select_one("td.t_f")
-            if not tf:
-                return ""
-            for junk in tf.select("i.pstatus, .quote, .jammer, script, style, ignore_js_op"):
-                junk.decompose()
-            return _clean_body(str(tf), 4000)
+            return _extract_discuz_body_and_images(soup, base_url="https://www.chiphell.com/")
 
         if sid in ("smzdm_digital", "smzdm_haitao", "smzdm_post"):
             hdrs = {**HTTP_HEADERS, "Referer": "https://faxian.smzdm.com/"}
             r = await client.get(url, headers=hdrs, timeout=14.0)
             if r.status_code != 200:
-                return ""
+                return "", []
             soup = BeautifulSoup(r.text, "html.parser")
             blocks = soup.select(".txt-detail, .baoliao-block, .item-preferential .describe, article.txt-detail, .article-content")
+            smzdm_imgs: list[str] = []
+            # Also collect main product gallery thumbnails if present
+            for g in soup.select(".focus-pic, .pic-wrap, .txt-detail, .baoliao-block, .article-content, .item-box.item-preferential"):
+                smzdm_imgs.extend(_extract_images_from_html(g, base_url=url, limit=12))
+            smzdm_imgs = _dedup_images(smzdm_imgs, limit=12)
+
             if blocks:
                 texts = [_clean_body(str(b), 2500) for b in blocks]
                 joined = "\n\n".join(t for t in texts if len(t) > 15)
                 if joined:
-                    return joined[:4000]
-            # Fallback to preferential item-box minus breadcrumbs
+                    return joined[:4000], smzdm_imgs
             box = soup.select_one(".item-box.item-preferential, .detail-content")
             if box:
                 for junk in box.select(".crumbs, .operate_box, .qrcode, script, style"):
                     junk.decompose()
-                return _clean_body(str(box), 4000)
-            return ""
+                return _clean_body(str(box), 4000), smzdm_imgs
+            return "", smzdm_imgs
     except Exception:
-        return ""
-    return ""
+        return "", []
+    return "", []
+
+
+async def fetch_item_detail_body(client: httpx.AsyncClient, item: dict[str, Any]) -> str:
+    body, _imgs = await fetch_item_detail(client, item)
+    return body
 
 
 def _make_source_client(source_id: str, timeout: float = 18.0) -> httpx.AsyncClient:
@@ -1376,11 +1512,12 @@ async def enrich_missing_contents(
         async def _worker(row: dict[str, Any]) -> bool:
             async with sem:
                 cli = clients[row.get("source_id") or ""]
-                body = await fetch_item_detail_body(cli, row)
+                body, imgs = await fetch_item_detail(cli, row)
                 await asyncio.sleep(0.2)
-                if body:
-                    pt, pc = extract_price(row.get("title") or "", summary=body)
-                    tags = extract_tags(row.get("title") or "", body, price_cny=pc if pc is not None else row.get("price_cny"))
+                if body or imgs:
+                    text_for_parse = body or (row.get("summary") or "")
+                    pt, pc = extract_price(row.get("title") or "", summary=text_for_parse)
+                    tags = extract_tags(row.get("title") or "", text_for_parse, price_cny=pc if pc is not None else row.get("price_cny"))
                     score = compute_junk_score(
                         row.get("source_id") or "",
                         row.get("title") or "",
@@ -1388,7 +1525,7 @@ async def enrich_missing_contents(
                         tags,
                         replies=int(row.get("replies") or 0),
                     )
-                    update_item_content(row["id"], body, price_text=pt, price_cny=pc, tags=tags, junk_score=score)
+                    update_item_content(row["id"], text_for_parse, price_text=pt, price_cny=pc, tags=tags, junk_score=score, images=imgs)
                     return True
                 update_item_content(row["id"], row.get("summary") or "")
                 return False

@@ -306,6 +306,16 @@
         ? `<a class="btn" href="https://www.goofish.com/search?q=${encodeURIComponent(goofishTerm)}" target="_blank" rel="noopener noreferrer">闲鱼搜「${escHtml(goofishTerm)}」↗</a>`
         : "";
 
+      const imgs = Array.isArray(it.images) && it.images.length ? it.images : (it.image_url ? [it.image_url] : []);
+      const imgsHtml = imgs.length
+        ? `<div class="reader-gallery">${imgs
+            .map(
+              (u, idx) =>
+                `<a class="reader-gallery-tile" href="${escHtml(u)}" target="_blank" rel="noopener noreferrer" title="点击查看大图 (${idx + 1}/${imgs.length})"><img src="${escHtml(u)}" alt="" loading="lazy" decoding="async" referrerpolicy="no-referrer"></a>`
+            )
+            .join("")}</div>`
+        : "";
+
       els.drawerBody.innerHTML = `
         <h3 class="reader-title">${escHtml(it.title)}</h3>
         <div class="reader-meta">
@@ -317,6 +327,7 @@
         </div>
         ${tagChips ? `<div class="reader-tags">${tagChips}</div>` : ""}
         ${aiSection}
+        ${imgsHtml}
         <div class="reader-body-head">采集正文</div>
         <article class="reader-body">${bodyParas}</article>
         <div class="reader-actions">

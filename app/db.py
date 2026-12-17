@@ -158,6 +158,7 @@ def init_db() -> None:
             ("price_diff_pct", "INTEGER"),
             ("price_advice", "TEXT DEFAULT ''"),
             ("benchmark_json", "TEXT DEFAULT '{}'"),
+            ("images_json", "TEXT DEFAULT '[]'"),
         ]
         for col_name, col_def in migrations:
             if col_name not in existing_cols:
@@ -211,6 +212,31 @@ def init_db() -> None:
         conn.execute("CREATE INDEX IF NOT EXISTS idx_comments_item ON item_comments(item_id, created_ts DESC);")
 
 
+def _merge_images(existing_json: str, new_imgs: Optional[list[str]], fallback_url: str = "", limit: int = 12) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    try:
+        prev = json.loads(existing_json or "[]")
+        if not isinstance(prev, list):
+            prev = []
+    except Exception:
+        prev = []
+    for raw in [*(prev or []), *(new_imgs or []), fallback_url]:
+        u = str(raw or "").strip()
+        if not u:
+            continue
+        if u.startswith("//"):
+            u = "https:" + u
+        if not u.startswith(("http://", "https://")):
+            continue
+        if u not in seen:
+            seen.add(u)
+            out.append(u)
+        if len(out) >= limit:
+            break
+    return out
+
+
 def upsert_items(rows: list[dict[str, Any]]) -> int:
     """Insert or update crawled items and keep FTS5 synchronized. Returns newly inserted count."""
     if not rows:
@@ -229,12 +255,17 @@ def upsert_items(rows: list[dict[str, Any]]) -> int:
                 pub_ts = now
 
             existing = conn.execute(
-                "SELECT id, replies, price_text, content, content_fetched FROM items WHERE url_hash = ?", (uh,)
+                "SELECT id, replies, price_text, content, content_fetched, image_url, COALESCE(images_json, '[]') AS images_json FROM items WHERE url_hash = ?",
+                (uh,),
             ).fetchone()
             item_content = (item.get("content") or "")[:16000]
             item_content_fetched = 1 if item.get("content_fetched") else 0
+            incoming_imgs = _merge_images("[]", item.get("images"), item.get("image_url") or "")
+            primary_img = (item.get("image_url") or "").strip() or (incoming_imgs[0] if incoming_imgs else "")
             if existing:
-                # Refresh dynamic fields; backfill content if newly available
+                merged_imgs = _merge_images(existing["images_json"], incoming_imgs, existing["image_url"] or primary_img)
+                merged_primary = existing["image_url"] or primary_img or (merged_imgs[0] if merged_imgs else "")
+                # Refresh dynamic fields; backfill content & multi-images if newly available
                 conn.execute(
                     """
                     UPDATE items
@@ -244,6 +275,8 @@ def upsert_items(rows: list[dict[str, Any]]) -> int:
                         junk_score = MAX(junk_score, ?),
                         content = CASE WHEN LENGTH(COALESCE(content, '')) < LENGTH(?) THEN ? ELSE content END,
                         content_fetched = CASE WHEN content_fetched = 0 AND ? = 1 THEN 1 ELSE content_fetched END,
+                        image_url = ?,
+                        images_json = ?,
                         fetched_ts = ?
                     WHERE id = ?
                     """,
@@ -255,6 +288,8 @@ def upsert_items(rows: list[dict[str, Any]]) -> int:
                         item_content,
                         item_content,
                         item_content_fetched,
+                        merged_primary,
+                        json.dumps(merged_imgs, ensure_ascii=False),
                         now,
                         existing["id"],
                     ),
@@ -265,8 +300,8 @@ def upsert_items(rows: list[dict[str, Any]]) -> int:
                     INSERT INTO items (
                         url_hash, title, url, source_id, source_name, category,
                         price_text, price_cny, mall, summary, content, content_fetched,
-                        tags_json, image_url, author, replies, junk_score, published_ts, fetched_ts
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        tags_json, image_url, images_json, author, replies, junk_score, published_ts, fetched_ts
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         uh,
@@ -282,7 +317,8 @@ def upsert_items(rows: list[dict[str, Any]]) -> int:
                         item_content,
                         item_content_fetched,
                         tags_json,
-                        item.get("image_url") or "",
+                        primary_img,
+                        json.dumps(incoming_imgs, ensure_ascii=False),
                         item.get("author") or "",
                         int(item.get("replies") or 0),
                         int(item.get("junk_score") or 50),
@@ -360,6 +396,12 @@ def _format_row(row: sqlite3.Row, include_content: bool = False) -> dict[str, An
             d["benchmark"] = json.loads(d.pop("benchmark_json", "{}") or "{}")
         except Exception:
             d["benchmark"] = {}
+    if "images_json" in d:
+        d["images"] = _merge_images(d.pop("images_json", "[]") or "[]", [], d.get("image_url") or "")
+    elif d.get("image_url"):
+        d["images"] = [d["image_url"]]
+    else:
+        d["images"] = []
     if not include_content:
         d.pop("content", None)
     return d
@@ -488,7 +530,8 @@ def get_item_by_id(item_id: int) -> Optional[dict[str, Any]]:
                    COALESCE(worth_up, 0) AS worth_up,
                    COALESCE(worth_down, 0) AS worth_down,
                    COALESCE(comment_count, 0) AS comment_count,
-                   image_url, author, replies, junk_score, published_ts, fetched_ts
+                   image_url, COALESCE(images_json, '[]') AS images_json,
+                   author, replies, junk_score, published_ts, fetched_ts
             FROM items
             WHERE id = ?
             """,
@@ -698,10 +741,14 @@ def update_item_content(
     price_cny: Optional[float] = None,
     tags: Optional[list[str]] = None,
     junk_score: Optional[int] = None,
+    images: Optional[list[str]] = None,
 ) -> None:
     clean_content = (content or "").strip()[:16000]
     with get_conn() as conn:
-        existing = conn.execute("SELECT summary, price_text, price_cny FROM items WHERE id = ?", (item_id,)).fetchone()
+        existing = conn.execute(
+            "SELECT summary, price_text, price_cny, image_url, COALESCE(images_json, '[]') AS images_json FROM items WHERE id = ?",
+            (item_id,),
+        ).fetchone()
         if not existing:
             return
         new_summary = existing["summary"]
@@ -709,26 +756,31 @@ def update_item_content(
             new_summary = clean_content.replace("\n", " ")[:240]
         new_pt = existing["price_text"] or price_text
         new_pc = existing["price_cny"] if existing["price_cny"] is not None else price_cny
+        merged_imgs = _merge_images(existing["images_json"], images, existing["image_url"] or "")
+        new_primary_img = existing["image_url"] or (merged_imgs[0] if merged_imgs else "")
+        imgs_json = json.dumps(merged_imgs, ensure_ascii=False)
         if tags is not None:
             conn.execute(
                 """
                 UPDATE items
                 SET content = ?, content_fetched = 1, summary = ?,
                     price_text = ?, price_cny = ?,
+                    image_url = ?, images_json = ?,
                     tags_json = ?, junk_score = MAX(junk_score, COALESCE(?, junk_score))
                 WHERE id = ?
                 """,
-                (clean_content, new_summary, new_pt, new_pc, json.dumps(tags, ensure_ascii=False), junk_score, item_id),
+                (clean_content, new_summary, new_pt, new_pc, new_primary_img, imgs_json, json.dumps(tags, ensure_ascii=False), junk_score, item_id),
             )
         else:
             conn.execute(
                 """
                 UPDATE items
                 SET content = ?, content_fetched = 1, summary = ?,
-                    price_text = ?, price_cny = ?
+                    price_text = ?, price_cny = ?,
+                    image_url = ?, images_json = ?
                 WHERE id = ?
                 """,
-                (clean_content, new_summary, new_pt, new_pc, item_id),
+                (clean_content, new_summary, new_pt, new_pc, new_primary_img, imgs_json, item_id),
             )
 
 
