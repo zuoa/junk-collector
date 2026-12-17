@@ -40,6 +40,7 @@ from app.db import (
     get_credential,
     get_item_by_id,
     get_llm_config,
+    get_related_items,
     get_stats,
     init_db,
     list_credentials,
@@ -142,7 +143,7 @@ app.mount("/static", CachedStaticFiles(directory=str(STATIC_DIR)), name="static"
 templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
 templates.env.filters["reltime"] = _format_rel_time
 
-ASSET_VERSION = "20261217g"
+ASSET_VERSION = "20261217h"
 
 
 def _compute_etag(payload: Any) -> str:
@@ -197,6 +198,33 @@ async def index(
             "active_sort": sort,
             "refresh_minutes": REFRESH_INTERVAL_MINUTES,
         },
+    )
+
+
+@app.get("/item/{item_id}", response_class=HTMLResponse)
+async def item_detail_page(request: Request, item_id: int):
+    """Local SSR item detail page showing extracted structured fields, full body, and outbound link button."""
+    item = get_item_by_id(item_id)
+    if not item:
+        raise HTTPException(status_code=404, detail="该情报条目不存在或已被清理")
+    cat_info = CATEGORY_MAP.get(item["category"], {"id": item["category"], "label": item["category"]})
+    body_raw = (item.get("content") or item.get("summary") or "").strip()
+    body_paragraphs = [p.strip() for p in body_raw.split("\n\n") if p.strip()] if body_raw else []
+    related = get_related_items(item["category"], item["id"], limit=6)
+    goofish_kw = (item["hardware"][0] if item.get("hardware") else "") or item["title"][:22]
+
+    return templates.TemplateResponse(
+        request=request,
+        name="item_detail.html",
+        context={
+            "asset_v": ASSET_VERSION,
+            "item": item,
+            "cat_info": cat_info,
+            "body_paragraphs": body_paragraphs,
+            "related_items": related,
+            "goofish_kw": goofish_kw,
+        },
+        headers={"Cache-Control": "public, max-age=30"},
     )
 
 

@@ -128,7 +128,7 @@
         ? `<span class="mall-text">${escHtml(item.mall)}</span>`
         : "";
     const replyHtml = item.replies > 0 ? `<span class="reply-stat">${item.replies} 讨论</span>` : "";
-    const readerLabel = item.llm_status === "done" ? "AI研报/正文" : item.has_content ? "看正文" : "摘要";
+    const readerLabel = item.llm_status === "done" ? "速览研报" : item.has_content ? "侧栏速览" : "摘要";
     const readerBtn =
       item.has_content || item.ai_summary || item.summary
         ? `<button type="button" class="expand-btn" data-open-reader="${item.id}">${readerLabel}</button>`
@@ -141,7 +141,7 @@
         <div class="col-thumb" ${state.showThumbs ? "" : "hidden"}>${thumbHtml}</div>
         <div class="col-main">
           <div class="row-title-line">
-            ${dealTypeHtml}<a class="row-title" href="${escHtml(item.url)}" target="_blank" rel="noopener noreferrer">${escHtml(item.title)}</a>${priceNoteHtml}
+            ${dealTypeHtml}<a class="row-title" href="/item/${item.id}">${escHtml(item.title)}</a>${priceNoteHtml}
           </div>
           ${aiLineHtml}
           <div class="row-sub-line">
@@ -294,7 +294,8 @@
         <div class="reader-body-head">采集正文</div>
         <article class="reader-body">${bodyParas}</article>
         <div class="reader-actions">
-          <a class="btn btn-primary" href="${escHtml(it.url)}" target="_blank" rel="noopener noreferrer">查看原帖 ↗</a>
+          <a class="btn btn-primary" href="${escHtml(it.url)}" target="_blank" rel="noopener noreferrer">访问原始链接 ↗</a>
+          <a class="btn" href="/item/${it.id}">完整详情页</a>
           <a class="btn" href="https://www.goofish.com/search?q=${goofishQ}" target="_blank" rel="noopener noreferrer">闲鱼比价 ↗</a>
         </div>
       `;
@@ -318,10 +319,11 @@
         (it) => `
         <div class="saved-item">
           <div>
-            <a href="${escHtml(it.url)}" target="_blank" rel="noopener noreferrer">${escHtml(it.title)}</a>
+            <a href="/item/${escHtml(it.id)}">${escHtml(it.title)}</a>
             <div style="font-size:11.5px;color:var(--ink-muted);margin-top:3px">
               ${it.price ? `<strong style="color:var(--accent-copper);margin-right:6px">${escHtml(it.price)}</strong>` : ""}
               ${escHtml(it.source || "")}
+              · <a href="${escHtml(it.url)}" target="_blank" rel="noopener noreferrer" style="color:var(--accent-pcb)">原始链接 ↗</a>
             </div>
           </div>
           <button type="button" class="op-btn" data-remove-saved="${escHtml(it.id)}">移除</button>
@@ -482,6 +484,10 @@
     } else if (e.key === "k") {
       moveCursor(-1);
     } else if (e.key === "o" || e.key === "Enter") {
+      const rows = $$(".feed-row", els.feedList);
+      const row = rows[state.cursorIndex];
+      if (row && row.dataset.id) window.location.href = `/item/${row.dataset.id}`;
+    } else if (e.key === "O") {
       const rows = $$(".feed-row", els.feedList);
       const row = rows[state.cursorIndex];
       if (row && row.dataset.url) window.open(row.dataset.url, "_blank", "noopener");

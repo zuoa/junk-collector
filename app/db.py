@@ -409,6 +409,22 @@ def get_item_by_id(item_id: int) -> Optional[dict[str, Any]]:
     return d
 
 
+def get_related_items(category: str, exclude_id: int, limit: int = 6) -> list[dict[str, Any]]:
+    with get_conn() as conn:
+        rows = conn.execute(
+            """
+            SELECT id, title, source_name, category, price_text, price_cny,
+                   deal_type, worth_stars, published_ts
+            FROM items
+            WHERE category = ? AND id != ?
+            ORDER BY published_ts DESC
+            LIMIT ?
+            """,
+            (category, exclude_id, limit),
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
 def get_items_needing_content(limit: int = 20, source_id: Optional[str] = None) -> list[dict[str, Any]]:
     where = ["content_fetched = 0"]
     params: list[Any] = []

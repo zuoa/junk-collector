@@ -970,6 +970,197 @@ kbd {
 }
 .llm-num { width: 62px; text-align: center; padding: 5px 6px; }
 
+/* Local Item Detail Page (/item/{id}) */
+.detail-wrap {
+  max-width: 860px;
+  padding-top: 18px;
+  padding-bottom: 44px;
+}
+.detail-card {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-hair);
+  border-radius: var(--radius);
+  padding: 22px 24px;
+}
+.detail-head {
+  padding-bottom: 16px;
+  margin-bottom: 18px;
+  border-bottom: 1px solid var(--border-hair);
+}
+.detail-badges {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 7px;
+  font-size: 12px;
+  color: var(--ink-muted);
+  margin-bottom: 10px;
+}
+.cat-pill-link {
+  padding: 1px 7px;
+  border-radius: 4px;
+  background: var(--bg-subtle);
+  color: var(--ink-primary);
+  font-weight: 600;
+  font-size: 11.5px;
+}
+.cat-pill-link:hover { color: var(--accent-pcb); }
+.detail-title {
+  margin: 0 0 12px;
+  font-size: 20px;
+  line-height: 1.38;
+  letter-spacing: -0.01em;
+  word-break: break-word;
+}
+.detail-price-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-bottom: 14px;
+}
+.detail-price {
+  font-family: var(--font-mono);
+  font-size: 22px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  color: var(--accent-copper);
+}
+.detail-price.is-bargain {
+  background: var(--accent-copper-soft);
+  padding: 2px 9px;
+  border-radius: 5px;
+}
+.detail-price-note {
+  font-size: 12.5px;
+  color: var(--ink-secondary);
+}
+.detail-score-pill {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  padding: 2px 8px;
+  border-radius: 99px;
+  background: var(--bg-subtle);
+  color: var(--ink-secondary);
+}
+.detail-cta-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.detail-cta-main {
+  height: 36px;
+  padding: 0 16px;
+  font-size: 13px;
+  font-weight: 600;
+}
+.is-starred-btn {
+  color: var(--accent-copper);
+  border-color: var(--accent-copper);
+  background: var(--accent-copper-soft);
+}
+.is-starred-btn svg { fill: currentColor; }
+
+.detail-sec-title {
+  margin: 0 0 10px;
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--ink-secondary);
+  letter-spacing: 0.02em;
+}
+.spec-section { margin-bottom: 20px; }
+.spec-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 1px;
+  margin: 0;
+  background: var(--border-hair);
+  border: 1px solid var(--border-hair);
+  border-radius: var(--radius);
+  overflow: hidden;
+}
+.spec-cell {
+  background: var(--bg-canvas);
+  padding: 10px 12px;
+}
+.spec-cell dt {
+  font-size: 11px;
+  color: var(--ink-muted);
+  margin-bottom: 4px;
+}
+.spec-cell dd {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--ink-primary);
+  line-height: 1.5;
+}
+.spec-chips { display: flex; flex-wrap: wrap; gap: 5px; }
+.spec-muted { color: var(--ink-muted); }
+
+.detail-body-sec { margin-bottom: 20px; }
+.detail-cover {
+  margin-bottom: 12px;
+}
+.detail-cover img {
+  max-width: 100%;
+  max-height: 320px;
+  object-fit: contain;
+  border-radius: var(--radius);
+  border: 1px solid var(--border-hair);
+  background: var(--bg-canvas);
+}
+.detail-prose {
+  padding: 14px 16px;
+  background: var(--bg-canvas);
+  border: 1px solid var(--border-hair);
+  border-radius: var(--radius);
+  font-size: 13.5px;
+  line-height: 1.75;
+}
+
+.detail-foot-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border-hair);
+}
+.detail-origin-url {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--ink-muted);
+  max-width: 440px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.related-section { margin-top: 20px; }
+.related-row {
+  display: grid;
+  grid-template-columns: 82px 1fr auto;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 12px;
+  border-bottom: 1px solid var(--border-hair);
+}
+.related-row:last-child { border-bottom: 0; }
+.related-row:hover { background: var(--bg-hover); }
+.related-price { display: flex; justify-content: flex-end; }
+.related-link { font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+@media (max-width: 680px) {
+  .detail-card { padding: 16px 14px; }
+  .detail-title { font-size: 17px; }
+  .spec-grid { grid-template-columns: 1fr; }
+  .related-row { grid-template-columns: 70px 1fr; }
+  .related-row .rel-time { display: none; }
+}
+
 .saved-item {
   display: flex;
   align-items: flex-start;

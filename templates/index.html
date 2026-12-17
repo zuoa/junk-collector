@@ -112,7 +112,7 @@
         共 <strong id="resultTotal">{{ initial_total }}</strong> 条匹配情报
       </div>
       <div class="feed-meta-right">
-        <span class="shortcut-hint"><kbd>j</kbd>/<kbd>k</kbd> 移动 · <kbd>e</kbd> 正文研报 · <kbd>o</kbd> 原帖 · <kbd>s</kbd> 收藏</span>
+        <span class="shortcut-hint"><kbd>j</kbd>/<kbd>k</kbd> 移动 · <kbd>Enter</kbd> 本地详情 · <kbd>e</kbd> 侧栏速览 · <kbd>s</kbd> 收藏</span>
       </div>
     </div>
 
@@ -143,7 +143,7 @@
                 {% if item.deal_type %}
                 <span class="deal-type-badge">{{ item.deal_type }}</span>
                 {% endif %}
-                <a class="row-title" href="{{ item.url }}" target="_blank" rel="noopener noreferrer">{{ item.title }}</a>
+                <a class="row-title" href="/item/{{ item.id }}">{{ item.title }}</a>
                 {% if item.price_note %}
                 <span class="price-note-inline">{{ item.price_note }}</span>
                 {% endif %}
@@ -172,7 +172,7 @@
                 {% endif %}
                 {% if item.has_content or item.ai_summary or item.summary %}
                 <button type="button" class="expand-btn" data-open-reader="{{ item.id }}">
-                  {% if item.llm_status == 'done' %}AI研报/正文{% elif item.has_content %}看正文{% else %}摘要{% endif %}
+                  {% if item.llm_status == 'done' %}速览研报{% elif item.has_content %}侧栏速览{% else %}摘要{% endif %}
                 </button>
                 {% endif %}
               </div>

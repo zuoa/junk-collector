@@ -1,0 +1,294 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>{{ item.title }} — 拾荒台 // BINLOG</title>
+  <meta name="description" content="{{ item.ai_summary or item.summary or item.title }}">
+  <script>
+    (function(){
+      var t = localStorage.getItem('binlog-theme');
+      if (t === 'dark' || (!t && window.matchMedia('(prefers-color-scheme: dark)').matches)) {
+        document.documentElement.dataset.theme = 'dark';
+      }
+    })();
+  </script>
+  <link rel="stylesheet" href="/static/style.css?v={{ asset_v }}">
+</head>
+<body>
+  <header class="topbar">
+    <div class="container topbar-inner" style="justify-content:space-between">
+      <div class="brand-group">
+        <a class="brand" href="/" aria-label="返回拾荒台首页">
+          <span class="brand-mark" aria-hidden="true"></span>
+          <span class="brand-cn">拾荒台</span>
+          <span class="brand-en">BINLOG</span>
+        </a>
+        <a class="btn btn-ghost" href="/" style="height:28px;font-size:12px">← 返回列表</a>
+      </div>
+
+      <div class="actions">
+        <button type="button" class="btn btn-ghost" id="detailStarBtn" data-id="{{ item.id }}">
+          <svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">
+            <path d="M5 3.5h10a1 1 0 0 1 1 1v12.2l-6-3.4-6 3.4V4.5a1 1 0 0 1 1-1z"/>
+          </svg>
+          <span id="detailStarText">收藏</span>
+        </button>
+        <a class="btn btn-primary" href="{{ item.url }}" target="_blank" rel="noopener noreferrer">
+          访问原始链接 ↗
+        </a>
+        <button type="button" class="btn btn-icon" id="btnTheme" title="切换亮/暗工作台主题" aria-label="切换主题">
+          <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">
+            <circle cx="10" cy="10" r="4"/><path d="M10 2.5v2M10 15.5v2M2.5 10h2M15.5 10h2M4.7 4.7l1.4 1.4M13.9 13.9l1.4 1.4M15.3 4.7l-1.4 1.4M6.1 13.9l-1.4 1.4" stroke-linecap="round"/>
+          </svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main class="container detail-wrap">
+    <article class="detail-card">
+      <!-- Top Hero Header -->
+      <header class="detail-head">
+        <div class="detail-badges">
+          <a class="cat-pill-link" href="/?category={{ item.category }}">{{ cat_info.label }}</a>
+          {% if item.deal_type %}
+          <span class="deal-type-badge">{{ item.deal_type }}</span>
+          {% endif %}
+          <span class="src-pill">{{ item.source_name }}</span>
+          {% if item.mall and item.mall != item.source_name %}
+          <span class="mall-text">{{ item.mall }}</span>
+          {% endif %}
+          <time class="rel-time" datetime="{{ item.published_ts }}">{{ item.published_ts | reltime }}</time>
+        </div>
+
+        <h1 class="detail-title">{{ item.title }}</h1>
+
+        <div class="detail-price-bar">
+          {% if item.price_text %}
+          <span class="detail-price {% if item.price_cny is not none and item.price_cny <= 100 %}is-bargain{% endif %}">{{ item.price_text }}</span>
+          {% endif %}
+          {% if item.price_note %}
+          <span class="detail-price-note">{{ item.price_note }}</span>
+          {% endif %}
+          {% if item.worth_stars %}
+          <span class="ai-stars" title="AI 推荐星级 {{ item.worth_stars }}/5">
+            {% for _ in range(item.worth_stars) %}★{% endfor %}{% for _ in range(5 - item.worth_stars) %}☆{% endfor %}
+          </span>
+          {% endif %}
+          <span class="detail-score-pill">含金量 {{ item.junk_score }}/100</span>
+        </div>
+
+        <div class="detail-cta-row">
+          <a class="btn btn-primary detail-cta-main" href="{{ item.url }}" target="_blank" rel="noopener noreferrer">
+            前往原站查看原始链接 ↗
+          </a>
+          <a class="btn" href="https://www.goofish.com/search?q={{ goofish_kw | urlencode }}" target="_blank" rel="noopener noreferrer">
+            去闲鱼比价 ↗
+          </a>
+          <button type="button" class="btn" id="btnCopyLink">复制本页链接</button>
+        </div>
+      </header>
+
+      <!-- AI Report Callout (if LLM analyzed) -->
+      {% if item.llm_status == 'done' %}
+      <section class="ai-report-box" style="margin:0 0 18px">
+        <div class="ai-report-head">
+          <span class="ai-report-title">AI 垃圾佬研报{% if item.deal_type %} · {{ item.deal_type }}{% endif %}</span>
+          <span class="ai-report-foot" style="margin:0">模型：{{ item.llm_model or 'LLM' }}</span>
+        </div>
+        {% if item.ai_summary %}
+        <p class="ai-oneliner">{{ item.ai_summary }}</p>
+        {% endif %}
+        {% if item.ai_verdict %}
+        <div class="ai-verdict"><strong>实操 / 避坑建议：</strong>{{ item.ai_verdict }}</div>
+        {% endif %}
+      </section>
+      {% endif %}
+
+      <!-- Structured Specification Grid -->
+      <section class="spec-section">
+        <h2 class="detail-sec-title">提取到的结构化信息</h2>
+        <dl class="spec-grid">
+          <div class="spec-cell">
+            <dt>主要硬件 / 型号</dt>
+            <dd>
+              {% if item.hardware %}
+                <div class="spec-chips">
+                  {% for hw in item.hardware %}
+                  <a class="hw-chip" href="/?q={{ hw | urlencode }}">{{ hw }}</a>
+                  {% endfor %}
+                </div>
+              {% else %}
+                <span class="spec-muted">待 AI 深度提取</span>
+              {% endif %}
+            </dd>
+          </div>
+
+          <div class="spec-cell">
+            <dt>参考价格与条件</dt>
+            <dd>
+              {% if item.price_text %}
+                <strong style="color:var(--accent-copper);font-family:var(--font-mono)">{{ item.price_text }}</strong>
+                {% if item.price_note %}<span style="margin-left:6px;color:var(--ink-secondary)">{{ item.price_note }}</span>{% endif %}
+              {% else %}
+                <span class="spec-muted">未标明具体价格</span>
+              {% endif %}
+            </dd>
+          </div>
+
+          <div class="spec-cell">
+            <dt>呈现形式 / 分区</dt>
+            <dd>
+              {% if item.deal_type %}<span class="deal-type-badge">{{ item.deal_type }}</span>{% endif %}
+              <span>{{ cat_info.label }}</span>
+            </dd>
+          </div>
+
+          <div class="spec-cell">
+            <dt>精选标签</dt>
+            <dd>
+              {% if item.tags %}
+                <div class="spec-chips">
+                  {% for tag in item.tags %}
+                  <a class="hw-tag {% if tag == '百元白菜' %}hw-tag-hot{% endif %}" href="/?q={{ tag | urlencode }}">{{ tag }}</a>
+                  {% endfor %}
+                </div>
+              {% else %}
+                <span class="spec-muted">无</span>
+              {% endif %}
+            </dd>
+          </div>
+
+          <div class="spec-cell">
+            <dt>来源与作者</dt>
+            <dd>
+              {{ item.source_name }}{% if item.mall and item.mall != item.source_name %} · {{ item.mall }}{% endif %}
+              {% if item.author %} · 作者：{{ item.author }}{% endif %}
+            </dd>
+          </div>
+
+          <div class="spec-cell">
+            <dt>社区互动 / 时效</dt>
+            <dd>
+              {% if item.replies > 0 %}{{ item.replies }} 条讨论 · {% endif %}{{ item.published_ts | reltime }}
+            </dd>
+          </div>
+        </dl>
+      </section>
+
+      <!-- Full Crawled Content -->
+      <section class="detail-body-sec">
+        <h2 class="detail-sec-title">采集正文内容</h2>
+        {% if item.image_url %}
+        <div class="detail-cover">
+          <img src="{{ item.image_url }}" alt="{{ item.title }}" loading="lazy" decoding="async" referrerpolicy="no-referrer">
+        </div>
+        {% endif %}
+        <div class="reader-body detail-prose">
+          {% if body_paragraphs %}
+            {% for para in body_paragraphs %}
+            <p>{{ para }}</p>
+            {% endfor %}
+          {% else %}
+            <p class="spec-muted">该条目暂未采集到更多正文，可点击下方按钮直接访问原始链接查看完整内容。</p>
+          {% endif %}
+        </div>
+      </section>
+
+      <!-- Bottom Outbound Bar -->
+      <footer class="detail-foot-bar">
+        <div class="detail-origin-url" title="{{ item.url }}">原始链接：{{ item.url }}</div>
+        <div class="detail-cta-row" style="margin:0">
+          <a class="btn btn-primary" href="{{ item.url }}" target="_blank" rel="noopener noreferrer">访问原始链接 ↗</a>
+          <a class="btn" href="/">← 返回情报列表</a>
+        </div>
+      </footer>
+    </article>
+
+    {% if related_items %}
+    <section class="related-section">
+      <h2 class="detail-sec-title" style="margin-bottom:8px">同分区近期情报 · {{ cat_info.label }}</h2>
+      <div class="feed-board">
+        <ul class="feed-list">
+          {% for rel in related_items %}
+          <li class="related-row">
+            <span class="related-price">
+              {% if rel.price_text %}
+                <span class="price-val {% if rel.price_cny is not none and rel.price_cny <= 100 %}is-bargain{% endif %}">{{ rel.price_text }}</span>
+              {% else %}
+                <span class="price-stamp">{{ rel.deal_type or cat_info.short }}</span>
+              {% endif %}
+            </span>
+            <a class="row-title related-link" href="/item/{{ rel.id }}">{{ rel.title }}</a>
+            <time class="rel-time">{{ rel.published_ts | reltime }}</time>
+          </li>
+          {% endfor %}
+        </ul>
+      </div>
+    </section>
+    {% endif %}
+  </main>
+
+  <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+
+  <script>
+    (() => {
+      const SAVED_KEY = 'binlog-saved-v1';
+      const itemData = {
+        id: String({{ item.id }}),
+        title: {{ item.title | tojson }},
+        url: {{ item.url | tojson }},
+        price: {{ item.price_text | tojson }},
+        source: {{ item.source_name | tojson }}
+      };
+      const starBtn = document.getElementById('detailStarBtn');
+      const starText = document.getElementById('detailStarText');
+      const toast = document.getElementById('toast');
+      let tmr = null;
+      function showToast(msg) {
+        toast.textContent = msg;
+        toast.hidden = false;
+        clearTimeout(tmr);
+        tmr = setTimeout(() => { toast.hidden = true; }, 2200);
+      }
+      function getSaved() {
+        try { return JSON.parse(localStorage.getItem(SAVED_KEY) || '{}'); } catch { return {}; }
+      }
+      function syncStar() {
+        const starred = Boolean(getSaved()[itemData.id]);
+        starBtn.classList.toggle('is-starred-btn', starred);
+        starText.textContent = starred ? '已收藏' : '收藏';
+      }
+      starBtn.addEventListener('click', () => {
+        const map = getSaved();
+        if (map[itemData.id]) {
+          delete map[itemData.id];
+          showToast('已移出收藏夹');
+        } else {
+          map[itemData.id] = { ...itemData, savedAt: Date.now() };
+          showToast('已加入本地收藏夹');
+        }
+        localStorage.setItem(SAVED_KEY, JSON.stringify(map));
+        syncStar();
+      });
+      syncStar();
+
+      document.getElementById('btnCopyLink').addEventListener('click', async () => {
+        try {
+          await navigator.clipboard.writeText(window.location.href);
+          showToast('已复制本页链接');
+        } catch {
+          showToast('复制失败，请手动复制地址栏');
+        }
+      });
+
+      document.getElementById('btnTheme').addEventListener('click', () => {
+        const next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
+        document.documentElement.dataset.theme = next;
+        localStorage.setItem('binlog-theme', next);
+      });
+    })();
+  </script>
+</body>
+</html>
