@@ -394,7 +394,9 @@ kbd {
 /* Signature Left Copper Price Telemetry Column */
 .col-price {
   display: flex;
-  justify-content: flex-end;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 3px;
   padding-top: 1px;
 }
 .price-val {
@@ -1354,6 +1356,81 @@ kbd {
   font-size: 12.5px;
   color: var(--ink-muted);
 }
+
+/* Price Comparison Level Badges & Evidence Card */
+.plvl-tag {
+  font-size: 10px;
+  font-weight: 600;
+  padding: 0 4px;
+  border-radius: 3px;
+  white-space: nowrap;
+  line-height: 1.5;
+}
+.plvl-pill {
+  display: inline-flex;
+  align-items: center;
+  font-size: 12px;
+  font-weight: 700;
+  padding: 2px 9px;
+  border-radius: 4px;
+  white-space: nowrap;
+}
+.plvl-god { background: var(--accent-pcb); color: #FFFFFF; }
+[data-theme="dark"] .plvl-god { color: #091710; }
+.plvl-good { background: var(--accent-pcb-soft); color: var(--accent-pcb); border: 1px solid var(--accent-pcb); }
+.plvl-fair { background: var(--bg-subtle); color: var(--ink-secondary); }
+.plvl-high { background: var(--accent-copper-soft); color: var(--accent-copper); border: 1px solid var(--accent-copper); }
+
+.price-verdict-box {
+  padding: 13px 15px;
+  margin-bottom: 18px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius);
+  background: var(--bg-canvas);
+}
+.plvl-box-god, .plvl-box-good { border-color: var(--accent-pcb); background: var(--accent-pcb-soft); }
+.plvl-box-high { border-color: var(--accent-copper); background: var(--accent-copper-soft); }
+.pv-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 7px;
+}
+.pv-title-group { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.pv-diff { font-family: var(--font-mono); font-size: 12px; font-weight: 600; color: var(--ink-primary); }
+.pv-sample-cnt { font-family: var(--font-mono); font-size: 11px; color: var(--ink-muted); }
+.pv-ref { font-size: 12.5px; color: var(--ink-secondary); margin-bottom: 5px; }
+.pv-ref strong { color: var(--ink-primary); font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+.pv-advice { margin: 0; font-size: 13px; line-height: 1.55; color: var(--ink-primary); font-weight: 500; }
+.pv-evidence { margin-top: 9px; font-size: 12px; }
+.pv-evidence summary { cursor: pointer; color: var(--accent-pcb); font-weight: 500; }
+.pv-evidence-list {
+  list-style: none;
+  margin: 8px 0 0;
+  padding: 8px 10px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-hair);
+  border-radius: 4px;
+}
+.pv-evidence-list li {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 4px 0;
+  border-bottom: 1px solid var(--border-hair);
+  font-size: 12px;
+}
+.pv-evidence-list li:last-child { border-bottom: 0; }
+.pv-ev-price {
+  font-family: var(--font-mono);
+  font-weight: 700;
+  color: var(--accent-copper);
+  min-width: 58px;
+}
+.pv-evidence-list a:hover { color: var(--accent-pcb); text-decoration: underline; }
 
 .saved-item {
   display: flex;

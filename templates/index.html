@@ -83,6 +83,7 @@
         <button type="button" class="chip {% if active_max_price == 300 %}is-active{% endif %}" data-max-price="300">≤¥300 捡漏</button>
         <button type="button" class="chip {% if active_max_price == 1000 %}is-active{% endif %}" data-max-price="1000">≤¥1000</button>
         <button type="button" class="chip" id="btnHasPrice" data-has-price="0">仅看有标价</button>
+        <button type="button" class="chip chip-worth {% if active_worth_buy %}is-active{% endif %}" id="btnWorthBuy">AI 判值得买</button>
       </div>
 
       <div class="toolbar-right">
@@ -125,6 +126,9 @@
             <div class="col-price">
               {% if item.price_text %}
                 <span class="price-val {% if item.price_cny is not none and item.price_cny <= 100 %}is-bargain{% endif %}">{{ item.price_text }}</span>
+                {% if item.price_level in ('神价闭眼冲', '好价值得买', '行情平价', '偏贵不值') %}
+                <span class="plvl-tag plvl-{{ 'god' if item.price_level == '神价闭眼冲' else ('good' if item.price_level == '好价值得买' else ('fair' if item.price_level == '行情平价' else 'high')) }}">{{ item.price_level }}</span>
+                {% endif %}
               {% else %}
                 <span class="price-stamp stamp-{{ item.category }}">
                   {% if item.category == 'secondhand' %}二手{% elif item.category == 'minipc_nas' %}矿渣/网{% elif item.category == 'tinker' %}刷机折腾{% elif item.category == 'diy_parts' %}DIY配件{% elif item.category == 'overseas' %}海外{% else %}好价{% endif %}
@@ -260,6 +264,7 @@
       deal_type: {{ active_deal_type | tojson }},
       q: {{ active_q | tojson }},
       max_price: {{ active_max_price | tojson }},
+      worth_buy: {{ active_worth_buy | tojson }},
       sort: {{ active_sort | tojson }},
       total: {{ initial_total }},
       loaded: {{ initial_items | length }}

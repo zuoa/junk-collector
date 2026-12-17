@@ -6,6 +6,7 @@
     q: init.q || "",
     max_price: init.max_price || "",
     has_price: false,
+    worth_buy: Boolean(init.worth_buy),
     sort: init.sort || "latest",
     offset: init.loaded || 0,
     limit: 45,
@@ -32,6 +33,7 @@
     catBar: $("#catBar"),
     priceGroup: $("#priceGroup"),
     btnHasPrice: $("#btnHasPrice"),
+    btnWorthBuy: $("#btnWorthBuy"),
     dealTypeSelect: $("#dealTypeSelect"),
     sortGroup: $("#sortGroup"),
     toggleThumbs: $("#toggleThumbs"),
@@ -105,8 +107,17 @@
   function renderItemRow(item, savedMap) {
     const isStarred = Boolean(savedMap[String(item.id)]);
     const isBargain = item.price_cny !== null && item.price_cny !== undefined && item.price_cny <= 100;
+    const plvlMap = {
+      "神价闭眼冲": "plvl-god",
+      "好价值得买": "plvl-good",
+      "行情平价": "plvl-fair",
+      "偏贵不值": "plvl-high",
+    };
+    const plvlBadge = plvlMap[item.price_level]
+      ? `<span class="plvl-tag ${plvlMap[item.price_level]}">${escHtml(item.price_level)}</span>`
+      : "";
     const priceHtml = item.price_text
-      ? `<span class="price-val ${isBargain ? "is-bargain" : ""}">${escHtml(item.price_text)}</span>`
+      ? `<span class="price-val ${isBargain ? "is-bargain" : ""}">${escHtml(item.price_text)}</span>${plvlBadge}`
       : `<span class="price-stamp stamp-${escHtml(item.category)}">${escHtml(CAT_LABELS[item.category] || "情报")}</span>`;
 
     const thumbHtml = item.image_url
@@ -187,6 +198,7 @@
     if (state.q.trim()) params.set("q", state.q.trim());
     if (state.max_price) params.set("max_price", state.max_price);
     if (state.has_price) params.set("has_price", "true");
+    if (state.worth_buy) params.set("worth_buy", "true");
     params.set("sort", state.sort);
     params.set("limit", String(state.limit));
     params.set("offset", String(offset));
@@ -231,6 +243,7 @@
     if (state.deal_type) p.set("deal_type", state.deal_type);
     if (state.q.trim()) p.set("q", state.q.trim());
     if (state.max_price) p.set("max_price", state.max_price);
+    if (state.worth_buy) p.set("worth_buy", "true");
     if (state.sort && state.sort !== "latest") p.set("sort", state.sort);
     const qs = p.toString();
     history.replaceState(null, "", qs ? `/?${qs}` : "/");
@@ -365,7 +378,13 @@
       loadItems(false);
       return;
     }
-    $$(".chip:not(#btnHasPrice)", els.priceGroup).forEach((b) => b.classList.remove("is-active"));
+    if (btn.id === "btnWorthBuy") {
+      state.worth_buy = !state.worth_buy;
+      btn.classList.toggle("is-active", state.worth_buy);
+      loadItems(false);
+      return;
+    }
+    $$(".chip:not(#btnHasPrice):not(#btnWorthBuy)", els.priceGroup).forEach((b) => b.classList.remove("is-active"));
     btn.classList.add("is-active");
     state.max_price = btn.dataset.maxPrice || "";
     loadItems(false);

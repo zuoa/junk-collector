@@ -58,7 +58,14 @@ from app.db import (
     save_credential,
     save_llm_config,
 )
-from app.llm import DEAL_TYPES, analyze_batch, get_llm_progress, is_llm_running, test_llm_connection
+from app.llm import (
+    DEAL_TYPES,
+    analyze_batch,
+    backfill_price_verdicts,
+    get_llm_progress,
+    is_llm_running,
+    test_llm_connection,
+)
 
 # Simple in-memory response cache invalidated whenever data updates
 _cache_version = int(time.time())
@@ -128,6 +135,11 @@ async def _background_llm_loop() -> None:
                     res = await analyze_batch(force_run=False)
                     if res.get("analyzed"):
                         _invalidate_cache()
+                else:
+                    # Backfill real-time price verdicts for already-analyzed priced items
+                    pres = await backfill_price_verdicts(limit=8)
+                    if pres.get("compared"):
+                        _invalidate_cache()
         except asyncio.CancelledError:
             break
         except Exception:
@@ -183,7 +195,7 @@ app.mount("/static", CachedStaticFiles(directory=str(STATIC_DIR)), name="static"
 templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
 templates.env.filters["reltime"] = _format_rel_time
 
-ASSET_VERSION = "20261217n"
+ASSET_VERSION = "20261217o"
 VISITOR_COOKIE_NAME = "binlog_vid"
 _comment_rate: dict[str, list[float]] = defaultdict(list)
 
@@ -222,6 +234,7 @@ async def index(
     deal_type: str = Query(""),
     q: str = Query(""),
     max_price: Optional[float] = Query(None),
+    worth_buy: bool = Query(False),
     sort: str = Query("latest"),
 ):
     if category not in CATEGORY_MAP:
@@ -232,6 +245,7 @@ async def index(
         deal_type=deal_type,
         q=q,
         max_price=max_price,
+        worth_buy_only=worth_buy,
         sort=sort,
         limit=45,
         offset=0,
@@ -255,6 +269,7 @@ async def index(
             "active_deal_type": deal_type,
             "active_q": q,
             "active_max_price": max_price,
+            "active_worth_buy": worth_buy,
             "active_sort": sort,
             "refresh_minutes": REFRESH_INTERVAL_MINUTES,
         },
@@ -379,11 +394,12 @@ async def api_items(
     max_price: Optional[float] = Query(None),
     has_price: bool = Query(False),
     ai_only: bool = Query(False),
+    worth_buy: bool = Query(False),
     sort: str = Query("latest"),
     limit: int = Query(45, ge=1, le=120),
     offset: int = Query(0, ge=0),
 ):
-    cache_key = f"items:{_cache_version}:{category}:{source}:{deal_type}:{q}:{max_price}:{has_price}:{ai_only}:{sort}:{limit}:{offset}"
+    cache_key = f"items:{_cache_version}:{category}:{source}:{deal_type}:{q}:{max_price}:{has_price}:{ai_only}:{worth_buy}:{sort}:{limit}:{offset}"
     now = time.time()
     cached = _api_cache.get(cache_key)
     if cached and now - cached[0] < _CACHE_TTL:
@@ -397,6 +413,7 @@ async def api_items(
             max_price=max_price,
             has_price_only=has_price,
             ai_only=ai_only,
+            worth_buy_only=worth_buy,
             sort=sort,
             limit=limit,
             offset=offset,

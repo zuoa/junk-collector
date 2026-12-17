@@ -68,6 +68,11 @@
           {% if item.price_text %}
           <span class="detail-price {% if item.price_cny is not none and item.price_cny <= 100 %}is-bargain{% endif %}">{{ item.price_text }}</span>
           {% endif %}
+          {% if item.price_level in ('神价闭眼冲', '好价值得买', '行情平价', '偏贵不值') %}
+          <span class="plvl-pill plvl-{{ 'god' if item.price_level == '神价闭眼冲' else ('good' if item.price_level == '好价值得买' else ('fair' if item.price_level == '行情平价' else 'high')) }}">
+            {{ item.price_level }}{% if item.price_diff_pct is not none %} ({{ '%+d' % item.price_diff_pct }}%){% endif %}
+          </span>
+          {% endif %}
           {% if item.price_note %}
           <span class="detail-price-note">{{ item.price_note }}</span>
           {% endif %}
@@ -119,6 +124,47 @@
           </div>
         </div>
       </section>
+
+      <!-- Real-Time Market Price Comparison & Verdict Card -->
+      {% if item.price_level in ('神价闭眼冲', '好价值得买', '行情平价', '偏贵不值') %}
+      <section class="price-verdict-box plvl-box-{{ 'god' if item.price_level == '神价闭眼冲' else ('good' if item.price_level == '好价值得买' else ('fair' if item.price_level == '行情平价' else 'high')) }}" aria-label="全网实时比价裁决">
+        <div class="pv-head">
+          <div class="pv-title-group">
+            <span class="plvl-pill plvl-{{ 'god' if item.price_level == '神价闭眼冲' else ('good' if item.price_level == '好价值得买' else ('fair' if item.price_level == '行情平价' else 'high')) }}">{{ item.price_level }}</span>
+            {% if item.price_diff_pct is not none %}
+            <span class="pv-diff">较参考中位价 {{ '便宜 ' ~ (-item.price_diff_pct) ~ '%' if item.price_diff_pct < 0 else ('高出 ' ~ item.price_diff_pct ~ '%' if item.price_diff_pct > 0 else '持平') }}</span>
+            {% endif %}
+          </div>
+          <span class="pv-sample-cnt">基于 {{ (item.benchmark or {}).get('sample_count', 0) }} 条真实行情样本</span>
+        </div>
+        {% if item.market_ref %}
+        <div class="pv-ref">参考行情：<strong>{{ item.market_ref }}</strong></div>
+        {% endif %}
+        {% if item.price_advice %}
+        <p class="pv-advice">{{ item.price_advice }}</p>
+        {% endif %}
+        {% set bench_samples = (item.benchmark or {}).get('samples') or [] %}
+        {% if bench_samples %}
+        <details class="pv-evidence">
+          <summary>查看 {{ bench_samples|length }} 条比价依据样本（慢慢买 / V2EX 二手 / 站内历史）</summary>
+          <ul class="pv-evidence-list">
+            {% for s in bench_samples %}
+            <li>
+              <span class="pv-ev-price">{{ s.price_text }}</span>
+              <span class="src-pill">{{ s.source }}</span>
+              {% if s.url %}
+              <a href="{{ s.url }}" {% if s.url.startswith('http') %}target="_blank" rel="noopener noreferrer"{% endif %}>{{ s.title }}</a>
+              {% else %}
+              <span>{{ s.title }}</span>
+              {% endif %}
+              {% if s.date %}<time class="rel-time">{{ s.date }}</time>{% endif %}
+            </li>
+            {% endfor %}
+          </ul>
+        </details>
+        {% endif %}
+      </section>
+      {% endif %}
 
       <!-- AI Report Callout (if LLM analyzed) -->
       {% if item.llm_status == 'done' %}

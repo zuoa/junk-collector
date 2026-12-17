@@ -153,6 +153,11 @@ def init_db() -> None:
             ("product_name", "TEXT DEFAULT ''"),
             ("is_valid", "INTEGER DEFAULT 1"),
             ("invalid_reason", "TEXT DEFAULT ''"),
+            ("price_level", "TEXT DEFAULT ''"),
+            ("market_ref", "TEXT DEFAULT ''"),
+            ("price_diff_pct", "INTEGER"),
+            ("price_advice", "TEXT DEFAULT ''"),
+            ("benchmark_json", "TEXT DEFAULT '{}'"),
         ]
         for col_name, col_def in migrations:
             if col_name not in existing_cols:
@@ -162,6 +167,19 @@ def init_db() -> None:
         conn.execute("CREATE INDEX IF NOT EXISTS idx_items_deal_type ON items(deal_type, published_ts DESC);")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_items_content_fetched ON items(content_fetched, published_ts DESC);")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_items_valid_pub ON items(is_valid, published_ts DESC);")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_items_price_level ON items(price_level, published_ts DESC);")
+
+        # 24h cached market price benchmarks keyed by normalized product name
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS price_benchmarks (
+                query_key TEXT PRIMARY KEY,
+                query_display TEXT DEFAULT '',
+                data_json TEXT NOT NULL,
+                updated_ts INTEGER NOT NULL
+            );
+            """
+        )
 
         # Community votes ("值" = 1 / "不值" = -1) with per-visitor uniqueness
         conn.execute(
@@ -337,6 +355,11 @@ def _format_row(row: sqlite3.Row, include_content: bool = False) -> dict[str, An
         d["hardware"] = json.loads(d.pop("hardware_json", "[]") or "[]")
     except Exception:
         d["hardware"] = []
+    if "benchmark_json" in d:
+        try:
+            d["benchmark"] = json.loads(d.pop("benchmark_json", "{}") or "{}")
+        except Exception:
+            d["benchmark"] = {}
     if not include_content:
         d.pop("content", None)
     return d
@@ -350,6 +373,7 @@ def query_items(
     max_price: Optional[float] = None,
     has_price_only: bool = False,
     ai_only: bool = False,
+    worth_buy_only: bool = False,
     include_invalid: bool = False,
     sort: str = "latest",
     limit: int = 50,
@@ -375,6 +399,9 @@ def query_items(
 
     if ai_only:
         where.append("llm_status = 'done'")
+
+    if worth_buy_only:
+        where.append("price_level IN ('神价闭眼冲', '好价值得买')")
 
     if max_price is not None and max_price > 0:
         where.append("price_cny IS NOT NULL AND price_cny <= ?")
@@ -409,6 +436,10 @@ def query_items(
             SELECT id, url_hash, title, url, source_id, source_name, category,
                    price_text, price_cny, price_note, mall, summary, tags_json,
                    hardware_json, product_name, deal_type, ai_summary, ai_verdict, worth_stars,
+                   COALESCE(price_level, '') AS price_level,
+                   COALESCE(market_ref, '') AS market_ref,
+                   price_diff_pct,
+                   COALESCE(price_advice, '') AS price_advice,
                    llm_status, llm_model,
                    COALESCE(worth_up, 0) AS worth_up,
                    COALESCE(worth_down, 0) AS worth_down,
@@ -438,6 +469,11 @@ def get_item_by_id(item_id: int) -> Optional[dict[str, Any]]:
             SELECT id, url_hash, title, url, source_id, source_name, category,
                    price_text, price_cny, price_note, mall, summary, content, content_fetched,
                    tags_json, hardware_json, product_name, deal_type, ai_summary, ai_verdict, worth_stars,
+                   COALESCE(price_level, '') AS price_level,
+                   COALESCE(market_ref, '') AS market_ref,
+                   price_diff_pct,
+                   COALESCE(price_advice, '') AS price_advice,
+                   COALESCE(benchmark_json, '{}') AS benchmark_json,
                    llm_status, llm_model, llm_analyzed_ts,
                    COALESCE(is_valid, 1) AS is_valid,
                    COALESCE(invalid_reason, '') AS invalid_reason,
@@ -790,6 +826,117 @@ def save_item_llm_analysis(item_id: int, analysis: dict[str, Any], model_name: s
                 item_id,
             ),
         )
+
+
+def save_item_price_verdict(
+    item_id: int,
+    *,
+    price_level: str,
+    market_ref: str,
+    price_diff_pct: Optional[int],
+    price_advice: str,
+    benchmark: dict[str, Any],
+) -> None:
+    with get_conn() as conn:
+        conn.execute(
+            """
+            UPDATE items
+            SET price_level = ?,
+                market_ref = ?,
+                price_diff_pct = ?,
+                price_advice = ?,
+                benchmark_json = ?
+            WHERE id = ?
+            """,
+            (
+                (price_level or "")[:20],
+                (market_ref or "")[:120],
+                price_diff_pct,
+                (price_advice or "")[:220],
+                json.dumps(benchmark or {}, ensure_ascii=False),
+                item_id,
+            ),
+        )
+
+
+def get_cached_benchmark(query_key: str, max_age_seconds: int = 86400) -> Optional[dict[str, Any]]:
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT data_json, updated_ts FROM price_benchmarks WHERE query_key = ?",
+            (query_key,),
+        ).fetchone()
+    if not row:
+        return None
+    if int(time.time()) - int(row["updated_ts"] or 0) > max_age_seconds:
+        return None
+    try:
+        return json.loads(row["data_json"])
+    except Exception:
+        return None
+
+
+def save_cached_benchmark(query_key: str, query_display: str, data: dict[str, Any]) -> None:
+    now = int(time.time())
+    with get_conn() as conn:
+        conn.execute(
+            """
+            INSERT INTO price_benchmarks (query_key, query_display, data_json, updated_ts)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(query_key) DO UPDATE SET
+                query_display = excluded.query_display,
+                data_json = excluded.data_json,
+                updated_ts = excluded.updated_ts
+            """,
+            (query_key, query_display[:60], json.dumps(data, ensure_ascii=False), now),
+        )
+
+
+def find_local_price_peers(tokens: list[str], exclude_id: int = 0, limit: int = 12) -> list[dict[str, Any]]:
+    clean_tokens = [t.strip() for t in tokens if len(t.strip()) >= 2][:3]
+    if not clean_tokens:
+        return []
+    where = ["COALESCE(is_valid, 1) = 1", "price_cny IS NOT NULL", "price_cny > 0"]
+    params: list[Any] = []
+    if exclude_id:
+        where.append("id != ?")
+        params.append(exclude_id)
+    for tok in clean_tokens:
+        like = f"%{tok}%"
+        where.append("(title LIKE ? OR product_name LIKE ? OR hardware_json LIKE ?)")
+        params.extend([like, like, like])
+    with get_conn() as conn:
+        rows = conn.execute(
+            f"""
+            SELECT id, title, url, source_name, category, price_text, price_cny, published_ts
+            FROM items
+            WHERE {' AND '.join(where)}
+            ORDER BY published_ts DESC
+            LIMIT ?
+            """,
+            [*params, limit],
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def get_items_needing_price_verdict(limit: int = 12) -> list[dict[str, Any]]:
+    with get_conn() as conn:
+        rows = conn.execute(
+            """
+            SELECT id, title, product_name, hardware_json, price_text, price_cny, price_note,
+                   category, deal_type, ai_summary, summary
+            FROM items
+            WHERE COALESCE(is_valid, 1) = 1
+              AND llm_status = 'done'
+              AND price_cny IS NOT NULL
+              AND price_cny > 0
+              AND COALESCE(price_level, '') = ''
+              AND (COALESCE(product_name, '') != '' OR COALESCE(hardware_json, '[]') != '[]')
+            ORDER BY published_ts DESC
+            LIMIT ?
+            """,
+            (limit,),
+        ).fetchall()
+    return [_format_row(r, include_content=False) for r in rows]
 
 
 def mark_item_llm_error(item_id: int, error_msg: str) -> None:

@@ -11,10 +11,18 @@ import httpx
 from app.crawlers import enrich_missing_contents
 from app.db import (
     get_item_by_id,
+    get_items_needing_price_verdict,
     get_items_pending_llm,
     get_llm_config,
     mark_item_llm_error,
     save_item_llm_analysis,
+    save_item_price_verdict,
+)
+from app.pricing import (
+    PRICE_LEVELS,
+    build_market_ref_summary,
+    compute_rule_price_verdict,
+    fetch_price_benchmark,
 )
 
 DEAL_TYPES = ("好价爆料", "个人二手", "刷机固件", "拆机评测", "改装教程", "避坑警示")
@@ -337,6 +345,29 @@ async def analyze_batch(
                             )
                             parsed = _normalize_analysis(_extract_json_object(raw_reply))
                             save_item_llm_analysis(item["id"], parsed, model)
+                            # If valid item has concrete product_name + numeric price, run real-time multi-source price judge
+                            final_pc = parsed.get("price_cny")
+                            if not isinstance(final_pc, (int, float)) or final_pc <= 0:
+                                final_pc = item.get("price_cny")
+                            final_pt = parsed.get("price_text") or item.get("price_text") or ""
+                            final_pn = parsed.get("product_name") or ""
+                            price_verdict_info = {}
+                            if parsed.get("is_valid") and final_pn and final_pc and float(final_pc) > 0:
+                                price_verdict_info = await _judge_item_price_with_rag(
+                                    client,
+                                    item_id=item["id"],
+                                    title=item.get("title") or "",
+                                    product_name=final_pn,
+                                    price_text=final_pt or f"¥{final_pc}",
+                                    price_cny=float(final_pc),
+                                    price_note=parsed.get("price_note") or "",
+                                    deal_type=parsed.get("deal_type") or "",
+                                    category=parsed.get("category") or item.get("category") or "",
+                                    base_url=base_url,
+                                    api_key=api_key,
+                                    model=model,
+                                    disable_think=disable_think,
+                                )
                             analyzed += 1
                             _llm_progress["done_in_batch"] = analyzed
                             if len(samples) < 3:
@@ -345,7 +376,8 @@ async def analyze_batch(
                                         "title": item.get("title", "")[:40],
                                         "is_valid": parsed["is_valid"],
                                         "invalid_reason": parsed["invalid_reason"],
-                                        "product_name": parsed["product_name"],
+                                        "product_name": final_pn,
+                                        "price_level": price_verdict_info.get("price_level", ""),
                                         "deal_type": parsed["deal_type"],
                                         "hardware": parsed["hardware"],
                                         "one_liner": parsed["one_liner"],
@@ -379,6 +411,165 @@ async def analyze_batch(
             "samples": samples,
             "errors": errors,
         }
+
+
+PRICE_JUDGE_PROMPT = """你是“垃圾佬”全网比价裁判。根据当前商品的标价、新旧/附带条件，结合提供的真实全网行情样本（慢慢买电商历史好价、V2EX社区二手、站内历史价），给出客观、毒辣、不废话的买不买裁决。
+请严格仅输出一个合法 JSON 对象：
+{
+  "price_level": "必须4选1：神价闭眼冲 | 好价值得买 | 行情平价 | 偏贵不值",
+  "market_ref": "精炼参考行情区间（<=45字），例如：全新好价 ¥103-143 · 二手约 ¥90-110",
+  "price_diff_pct": -18,
+  "price_advice": "一句话购买/避坑裁决（<=70字），明确说明比参考价便宜/贵多少、考虑全新与二手差价后值不值得冲"
+}
+规则：
+- 若当前是「二手/无电源/准系统/矿渣」，必须考虑与「全新电商价」的合理折价（二手通常至少比全新好价低 20% 才算值得买；若二手接近全新好价则果断判「偏贵不值」）。
+- price_diff_pct 为整数百分比（负数表示比参考中位价便宜，正数表示更贵）。
+- 严格基于给出的真实行情样本，不得凭空捏造样本里没有的平台价格。"""
+
+
+async def _judge_item_price_with_rag(
+    client: httpx.AsyncClient,
+    *,
+    item_id: int,
+    title: str,
+    product_name: str,
+    price_text: str,
+    price_cny: float,
+    price_note: str,
+    deal_type: str,
+    category: str,
+    base_url: str,
+    api_key: str,
+    model: str,
+    disable_think: bool,
+) -> dict[str, Any]:
+    bench = await fetch_price_benchmark(product_name, current_price_cny=price_cny, exclude_item_id=item_id)
+    if bench.get("sample_count", 0) == 0:
+        # No real external/local benchmark found — store clean marker so we don't loop endlessly
+        save_item_price_verdict(
+            item_id,
+            price_level="暂无比价",
+            market_ref="全网暂无同款可比样本",
+            price_diff_pct=None,
+            price_advice="",
+            benchmark=bench,
+        )
+        return {"compared": False, "sample_count": 0}
+
+    is_secondhand = category == "secondhand" or deal_type == "个人二手"
+    fallback = compute_rule_price_verdict(price_cny, bench, is_secondhand=is_secondhand)
+
+    sample_lines = "\n".join(
+        f"- [{s['source']}] {s['price_text']} | {s['title']}" + (f" ({s['date']})" if s.get("date") else "")
+        for s in (bench.get("samples") or [])[:6]
+    )
+    user_prompt = (
+        f"当前商品：{product_name}\n"
+        f"原始标题：{title}\n"
+        f"当前形态：{deal_type or category}（{'二手/个人闲置' if is_secondhand else '电商/新品或折腾'}）\n"
+        f"当前标价：{price_text}（折合 ¥{price_cny}）{f' · 条件：{price_note}' if price_note else ''}\n"
+        f"统计摘要：{bench.get('market_ref') or '见下方样本'}\n"
+        f"真实比价样本：\n{sample_lines}"
+    )
+
+    try:
+        raw = await _call_chat_completion(
+            client,
+            base_url=base_url,
+            api_key=api_key,
+            model=model,
+            messages=[
+                {"role": "system", "content": PRICE_JUDGE_PROMPT},
+                {"role": "user", "content": user_prompt},
+            ],
+            max_tokens=512,
+            temperature=0.15,
+            json_mode=True,
+            disable_thinking=disable_think,
+        )
+        obj = _extract_json_object(raw)
+        lvl = str(obj.get("price_level") or "").strip()
+        if lvl not in PRICE_LEVELS:
+            lvl = fallback["price_level"] or "行情平价"
+        mref = str(obj.get("market_ref") or "").strip() or fallback["market_ref"] or build_market_ref_summary(bench)
+        diff = obj.get("price_diff_pct")
+        if isinstance(diff, (int, float)) and -95 <= int(diff) <= 500:
+            diff_int: Optional[int] = int(round(diff))
+        else:
+            diff_int = fallback["price_diff_pct"]
+        advice = str(obj.get("price_advice") or "").strip() or fallback["price_advice"]
+    except Exception:
+        lvl = fallback["price_level"] or "行情平价"
+        mref = fallback["market_ref"]
+        diff_int = fallback["price_diff_pct"]
+        advice = fallback["price_advice"]
+
+    save_item_price_verdict(
+        item_id,
+        price_level=lvl,
+        market_ref=mref,
+        price_diff_pct=diff_int,
+        price_advice=advice,
+        benchmark=bench,
+    )
+    return {
+        "compared": True,
+        "sample_count": bench["sample_count"],
+        "price_level": lvl,
+        "market_ref": mref,
+        "price_diff_pct": diff_int,
+        "price_advice": advice,
+    }
+
+
+async def backfill_price_verdicts(limit: int = 8) -> dict[str, Any]:
+    """Run real-time price comparison + AI verdict for already-analyzed priced items missing a verdict."""
+    conf = get_llm_config()
+    if not conf.get("enabled"):
+        return {"ok": False, "compared": 0}
+    base_url = (conf.get("api_base_url") or "").strip()
+    api_key = (conf.get("api_key") or "").strip()
+    model = (conf.get("model") or "").strip()
+    if not base_url or not model:
+        return {"ok": False, "compared": 0}
+    if _llm_lock.locked():
+        return {"ok": False, "busy": True, "compared": 0}
+
+    rows = get_items_needing_price_verdict(limit=limit)
+    if not rows:
+        return {"ok": True, "compared": 0}
+
+    async with _llm_lock:
+        disable_think = _is_qwen3_model(model)
+        sem = asyncio.Semaphore(max(1, min(3, int(conf.get("concurrency") or 2))))
+        compared = 0
+        async with httpx.AsyncClient(follow_redirects=True, timeout=125.0) as client:
+            async def _one(it: dict[str, Any]):
+                nonlocal compared
+                async with sem:
+                    pname = (it.get("product_name") or (it.get("hardware") or [""])[0] or "").strip()
+                    if not pname or not it.get("price_cny"):
+                        return
+                    res = await _judge_item_price_with_rag(
+                        client,
+                        item_id=it["id"],
+                        title=it["title"],
+                        product_name=pname,
+                        price_text=it.get("price_text") or f"¥{it['price_cny']}",
+                        price_cny=float(it["price_cny"]),
+                        price_note=it.get("price_note") or "",
+                        deal_type=it.get("deal_type") or "",
+                        category=it.get("category") or "",
+                        base_url=base_url,
+                        api_key=api_key,
+                        model=model,
+                        disable_think=disable_think,
+                    )
+                    if res.get("compared"):
+                        compared += 1
+
+            await asyncio.gather(*(_one(r) for r in rows))
+        return {"ok": True, "checked": len(rows), "compared": compared}
 
 
 def is_llm_running() -> bool:
