@@ -4,6 +4,7 @@
   const els = {
     adminSummary: $("#adminSummary"),
     llmStatsLine: $("#llmStatsLine"),
+    llmLiveBanner: $("#llmLiveBanner"),
     llmForm: $("#llmForm"),
     llmBaseUrl: $("#llmBaseUrl"),
     llmApiKey: $("#llmApiKey"),
@@ -156,18 +157,62 @@
       .join("");
   }
 
+  let llmPollTimer = null;
+
   function renderLlmPanel(data) {
     const llm = data.llm || {};
+    const prog = llm.progress || {};
     els.llmStatsLine.innerHTML =
       `已采集正文 <strong>${data.with_content}</strong>/${data.total} 条 · ` +
       `AI 已分析 <strong>${data.ai_done}</strong> 条 · 待分析 <strong>${data.ai_pending}</strong> 条` +
-      (data.ai_error ? ` · 失败 ${data.ai_error} 条` : "");
-    els.llmBaseUrl.value = llm.api_base_url || "https://api.openai.com/v1";
-    els.llmModel.value = llm.model || "gpt-4o-mini";
-    els.llmEnabled.checked = Boolean(llm.enabled);
-    els.llmBatch.value = String(llm.batch_size || 12);
-    els.llmConc.value = String(llm.concurrency || 3);
-    els.llmApiKey.value = "";
+      (data.ai_error ? ` · <span style="color:var(--accent-copper)">失败 ${data.ai_error} 条</span>` : "");
+
+    // Live AI runner telemetry banner
+    if (llm.running || prog.running) {
+      els.llmLiveBanner.className = "cred-feedback is-ok";
+      els.llmLiveBanner.innerHTML =
+        `<strong>● AI 正在实时分析中</strong> · 当前批次已完成 <strong>${prog.done_in_batch || 0}/${prog.batch_total || 0}</strong>` +
+        (prog.failed_in_batch ? `（失败 ${prog.failed_in_batch}）` : "") +
+        (prog.current_title ? ` · 正在处理：${escHtml(prog.current_title)}` : "");
+      if (!llmPollTimer) {
+        llmPollTimer = setInterval(loadOverview, 3000);
+      }
+    } else {
+      if (llmPollTimer) {
+        clearInterval(llmPollTimer);
+        llmPollTimer = null;
+      }
+      const errList = llm.recent_errors || [];
+      const errHtml = errList.length
+        ? `<div style="margin-top:4px;font-size:11px">最近报错：${errList.map((e) => `「${escHtml(e.title)}」→ ${escHtml(e.error)}`).join("；")}</div>`
+        : "";
+      if (data.ai_error > 0 && data.ai_done === 0) {
+        els.llmLiveBanner.className = "cred-feedback is-err";
+        els.llmLiveBanner.innerHTML = `<strong>⚠ AI 队列最近执行失败 (${data.ai_error} 条)</strong>${errHtml}`;
+      } else if (llm.enabled) {
+        els.llmLiveBanner.className = "cred-feedback is-ok";
+        els.llmLiveBanner.innerHTML =
+          `<strong>● 自动 AI 队列已开启</strong>（每 25 秒自动接续分析待处理条目，无需等待）` +
+          (prog.last_summary ? ` · ${escHtml(prog.last_summary)}` : "") +
+          errHtml;
+      } else {
+        els.llmLiveBanner.className = "cred-feedback";
+        els.llmLiveBanner.innerHTML =
+          `<strong>○ 自动 AI 分析未开启</strong>（勾选下方「采集后自动 AI 分析」并保存，或点击「立即批量分析待处理」手动触发）` +
+          errHtml;
+      }
+    }
+
+    // Avoid overwriting user's active edits inside form inputs while polling
+    const activeEl = document.activeElement;
+    if (!activeEl || !els.llmForm.contains(activeEl)) {
+      els.llmBaseUrl.value = llm.api_base_url || "https://api.openai.com/v1";
+      els.llmModel.value = llm.model || "gpt-4o-mini";
+      els.llmEnabled.checked = Boolean(llm.enabled);
+      els.llmBatch.value = String(llm.batch_size || 12);
+      els.llmConc.value = String(llm.concurrency || 3);
+      els.llmApiKey.value = "";
+    }
     if (llm.has_api_key) {
       els.llmKeyStatus.textContent = `已保存 (${llm.api_key_masked}) · 更新于 ${llm.updated_rel}`;
       els.llmApiKey.placeholder = `已保存 (${llm.api_key_masked})，留空保持不变`;

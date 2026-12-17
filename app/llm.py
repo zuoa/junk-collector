@@ -44,6 +44,25 @@ SYSTEM_PROMPT = """你是一名资深中文数码硬件玩家（“垃圾佬”�
 
 _JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.S | re.I)
 _llm_lock = asyncio.Lock()
+_llm_progress: dict[str, Any] = {
+    "running": False,
+    "batch_total": 0,
+    "done_in_batch": 0,
+    "failed_in_batch": 0,
+    "current_title": "",
+    "started_ts": 0,
+    "last_finished_ts": 0,
+    "last_summary": "",
+}
+
+
+def get_llm_progress() -> dict[str, Any]:
+    return {**_llm_progress, "running": _llm_lock.locked()}
+
+
+def _is_qwen3_model(model: str) -> bool:
+    m = (model or "").lower()
+    return "qwen3" in m or "qwen-3" in m
 
 
 def _endpoint_url(base_url: str) -> str:
@@ -87,9 +106,10 @@ async def _call_chat_completion(
     api_key: str,
     model: str,
     messages: list[dict[str, str]],
-    max_tokens: int = 450,
+    max_tokens: int = 1024,
     temperature: float = 0.2,
     json_mode: bool = True,
+    disable_thinking: bool = False,
 ) -> str:
     url = _endpoint_url(base_url)
     headers = {"Content-Type": "application/json"}
@@ -102,14 +122,17 @@ async def _call_chat_completion(
         "temperature": temperature,
         "max_tokens": max_tokens,
     }
-    if json_mode:
+    if disable_thinking:
+        payload["chat_template_kwargs"] = {"enable_thinking": False}
+    elif json_mode:
         payload["response_format"] = {"type": "json_object"}
 
-    r = await client.post(url, headers=headers, json=payload, timeout=45.0)
-    # Some OpenAI-compatible gateways reject response_format; retry once without it
-    if r.status_code == 400 and json_mode:
+    r = await client.post(url, headers=headers, json=payload, timeout=120.0)
+    # Graceful fallback if gateway rejects chat_template_kwargs or response_format
+    if r.status_code in (400, 422) and ("chat_template_kwargs" in payload or "response_format" in payload):
+        payload.pop("chat_template_kwargs", None)
         payload.pop("response_format", None)
-        r = await client.post(url, headers=headers, json=payload, timeout=45.0)
+        r = await client.post(url, headers=headers, json=payload, timeout=120.0)
 
     if r.status_code != 200:
         detail = r.text[:240].replace("\n", " ")
@@ -120,7 +143,11 @@ async def _call_chat_completion(
     if not choices:
         raise RuntimeError("LLM API 返回缺少 choices 字段")
     msg = choices[0].get("message") or {}
-    return str(msg.get("content") or "")
+    content = str(msg.get("content") or "").strip()
+    if not content and msg.get("reasoning_content"):
+        # Fallback if a reasoning model put JSON inside reasoning_content
+        content = str(msg.get("reasoning_content") or "").strip()
+    return content
 
 
 async def test_llm_connection(cfg: Optional[dict[str, Any]] = None) -> dict[str, Any]:
@@ -133,19 +160,20 @@ async def test_llm_connection(cfg: Optional[dict[str, Any]] = None) -> dict[str,
 
     t0 = time.perf_counter()
     try:
-        async with httpx.AsyncClient(follow_redirects=True, timeout=25.0) as client:
+        async with httpx.AsyncClient(follow_redirects=True, timeout=60.0) as client:
             reply = await _call_chat_completion(
                 client,
                 base_url=base_url,
                 api_key=api_key,
                 model=model,
                 messages=[
-                    {"role": "system", "content": "请回复简短 JSON：{\"status\":\"ok\"}"},
+                    {"role": "system", "content": '请回复简短 JSON：{"status":"ok"}'},
                     {"role": "user", "content": "ping"},
                 ],
-                max_tokens=32,
+                max_tokens=64,
                 temperature=0.0,
                 json_mode=False,
+                disable_thinking=_is_qwen3_model(model),
             )
         latency_ms = int((time.perf_counter() - t0) * 1000)
         return {
@@ -157,11 +185,12 @@ async def test_llm_connection(cfg: Optional[dict[str, Any]] = None) -> dict[str,
         }
     except Exception as exc:
         latency_ms = int((time.perf_counter() - t0) * 1000)
+        err_text = f"{type(exc).__name__}: {exc}" if str(exc) else f"{type(exc).__name__}: 请求超时或连接中断"
         return {
             "ok": False,
             "latency_ms": latency_ms,
             "endpoint": _endpoint_url(base_url),
-            "error": str(exc),
+            "error": err_text,
         }
 
 
@@ -246,57 +275,84 @@ async def analyze_batch(
         failed = 0
         errors: list[str] = []
         samples: list[dict[str, Any]] = []
+        disable_think = _is_qwen3_model(model)
 
-        async with httpx.AsyncClient(follow_redirects=True, timeout=50.0) as client:
-            async def _run_one(item: dict[str, Any]):
-                nonlocal analyzed, failed
-                async with sem:
-                    raw_body = (item.get("content") or item.get("summary") or "").strip()
-                    if len(raw_body) > 4500:
-                        body = raw_body[:3200] + "\n\n...（中间略）...\n\n" + raw_body[-1300:]
-                    else:
-                        body = raw_body
-                    user_prompt = (
-                        f"来源：{item.get('source_name', '')} ({item.get('mall', '')})\n"
-                        f"标题：{item.get('title', '')}\n"
-                        f"初步识别价格：{item.get('price_text') or '无'}\n"
-                        f"回复数：{item.get('replies', 0)}\n"
-                        f"正文/字幕内容：\n{body or '（仅标题，无更多正文）'}"
-                    )
-                    try:
-                        raw_reply = await _call_chat_completion(
-                            client,
-                            base_url=base_url,
-                            api_key=api_key,
-                            model=model,
-                            messages=[
-                                {"role": "system", "content": SYSTEM_PROMPT},
-                                {"role": "user", "content": user_prompt},
-                            ],
-                            max_tokens=450,
-                            temperature=0.2,
-                            json_mode=True,
+        _llm_progress.update(
+            {
+                "running": True,
+                "batch_total": len(rows),
+                "done_in_batch": 0,
+                "failed_in_batch": 0,
+                "current_title": "",
+                "started_ts": int(time.time()),
+            }
+        )
+
+        try:
+            async with httpx.AsyncClient(follow_redirects=True, timeout=125.0) as client:
+                async def _run_one(item: dict[str, Any]):
+                    nonlocal analyzed, failed
+                    async with sem:
+                        _llm_progress["current_title"] = (item.get("title") or "")[:45]
+                        raw_body = (item.get("content") or item.get("summary") or "").strip()
+                        if len(raw_body) > 4500:
+                            body = raw_body[:3200] + "\n\n...（中间略）...\n\n" + raw_body[-1300:]
+                        else:
+                            body = raw_body
+                        user_prompt = (
+                            f"来源：{item.get('source_name', '')} ({item.get('mall', '')})\n"
+                            f"标题：{item.get('title', '')}\n"
+                            f"初步识别价格：{item.get('price_text') or '无'}\n"
+                            f"回复数：{item.get('replies', 0)}\n"
+                            f"正文/字幕内容：\n{body or '（仅标题，无更多正文）'}"
                         )
-                        parsed = _normalize_analysis(_extract_json_object(raw_reply))
-                        save_item_llm_analysis(item["id"], parsed, model)
-                        analyzed += 1
-                        if len(samples) < 3:
-                            samples.append(
-                                {
-                                    "title": item.get("title", "")[:40],
-                                    "product_name": parsed["product_name"],
-                                    "deal_type": parsed["deal_type"],
-                                    "hardware": parsed["hardware"],
-                                    "one_liner": parsed["one_liner"],
-                                }
+                        try:
+                            raw_reply = await _call_chat_completion(
+                                client,
+                                base_url=base_url,
+                                api_key=api_key,
+                                model=model,
+                                messages=[
+                                    {"role": "system", "content": SYSTEM_PROMPT},
+                                    {"role": "user", "content": user_prompt},
+                                ],
+                                max_tokens=1024,
+                                temperature=0.2,
+                                json_mode=True,
+                                disable_thinking=disable_think,
                             )
-                    except Exception as exc:
-                        failed += 1
-                        mark_item_llm_error(item["id"], str(exc))
-                        if len(errors) < 3:
-                            errors.append(str(exc)[:140])
+                            parsed = _normalize_analysis(_extract_json_object(raw_reply))
+                            save_item_llm_analysis(item["id"], parsed, model)
+                            analyzed += 1
+                            _llm_progress["done_in_batch"] = analyzed
+                            if len(samples) < 3:
+                                samples.append(
+                                    {
+                                        "title": item.get("title", "")[:40],
+                                        "product_name": parsed["product_name"],
+                                        "deal_type": parsed["deal_type"],
+                                        "hardware": parsed["hardware"],
+                                        "one_liner": parsed["one_liner"],
+                                    }
+                                )
+                        except Exception as exc:
+                            failed += 1
+                            _llm_progress["failed_in_batch"] = failed
+                            err_text = f"{type(exc).__name__}: {exc}" if str(exc) else f"{type(exc).__name__}: 请求超时或连接中断"
+                            mark_item_llm_error(item["id"], err_text)
+                            if len(errors) < 3:
+                                errors.append(err_text[:160])
 
-            await asyncio.gather(*(_run_one(r) for r in rows))
+                await asyncio.gather(*(_run_one(r) for r in rows))
+        finally:
+            _llm_progress.update(
+                {
+                    "running": False,
+                    "current_title": "",
+                    "last_finished_ts": int(time.time()),
+                    "last_summary": f"最近批次：成功 {analyzed} 条，失败 {failed} 条（模型 {model}）",
+                }
+            )
 
         return {
             "ok": analyzed > 0 or failed == 0,

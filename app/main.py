@@ -58,7 +58,7 @@ from app.db import (
     save_credential,
     save_llm_config,
 )
-from app.llm import DEAL_TYPES, analyze_batch, is_llm_running, test_llm_connection
+from app.llm import DEAL_TYPES, analyze_batch, get_llm_progress, is_llm_running, test_llm_connection
 
 # Simple in-memory response cache invalidated whenever data updates
 _cache_version = int(time.time())
@@ -66,6 +66,8 @@ _api_cache: dict[str, tuple[float, Any]] = {}
 _CACHE_TTL = 45.0
 _crawl_lock = asyncio.Lock()
 _bg_task: Optional[asyncio.Task] = None
+_llm_bg_task: Optional[asyncio.Task] = None
+_llm_wake_event = asyncio.Event()
 
 
 def _invalidate_cache() -> None:
@@ -114,21 +116,49 @@ async def _background_refresh_loop() -> None:
             pass
 
 
+async def _background_llm_loop() -> None:
+    """Continuously drain pending LLM queue in polite batches whenever auto-analysis is enabled."""
+    await asyncio.sleep(5)
+    while True:
+        try:
+            cfg = get_llm_config()
+            if cfg.get("enabled") and not is_llm_running():
+                st = get_stats()
+                if st["ai_pending"] > 0:
+                    res = await analyze_batch(force_run=False)
+                    if res.get("analyzed"):
+                        _invalidate_cache()
+        except asyncio.CancelledError:
+            break
+        except Exception:
+            pass
+
+        _llm_wake_event.clear()
+        try:
+            await asyncio.wait_for(_llm_wake_event.wait(), timeout=25.0)
+        except asyncio.TimeoutError:
+            pass
+        except asyncio.CancelledError:
+            break
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    global _bg_task
+    global _bg_task, _llm_bg_task
     init_db()
     ensure_admin_config()
     _bg_task = asyncio.create_task(_background_refresh_loop())
+    _llm_bg_task = asyncio.create_task(_background_llm_loop())
     try:
         yield
     finally:
-        if _bg_task:
-            _bg_task.cancel()
-            try:
-                await _bg_task
-            except asyncio.CancelledError:
-                pass
+        for t in (_bg_task, _llm_bg_task):
+            if t:
+                t.cancel()
+                try:
+                    await t
+                except asyncio.CancelledError:
+                    pass
 
 
 app = FastAPI(
@@ -153,7 +183,7 @@ app.mount("/static", CachedStaticFiles(directory=str(STATIC_DIR)), name="static"
 templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
 templates.env.filters["reltime"] = _format_rel_time
 
-ASSET_VERSION = "20261217l"
+ASSET_VERSION = "20261217m"
 VISITOR_COOKIE_NAME = "binlog_vid"
 _comment_rate: dict[str, list[float]] = defaultdict(list)
 
@@ -530,6 +560,15 @@ async def api_admin_overview():
             }
         )
 
+    with get_conn() as conn:
+        err_rows = conn.execute(
+            "SELECT id, title, llm_error FROM items WHERE llm_status = 'error' ORDER BY id DESC LIMIT 3"
+        ).fetchall()
+    recent_llm_errors = [
+        {"id": r["id"], "title": (r["title"] or "")[:32], "error": r["llm_error"] or "未知超时/错误"}
+        for r in err_rows
+    ]
+
     llm_raw = get_llm_config()
     raw_key = llm_raw.get("api_key") or ""
     key_masked = f"{raw_key[:6]}...{raw_key[-4:]}" if len(raw_key) > 12 else ("***已保存***" if raw_key else "")
@@ -543,6 +582,8 @@ async def api_admin_overview():
         "concurrency": int(llm_raw.get("concurrency") or 3),
         "updated_rel": _format_rel_time(llm_raw.get("updated_ts", 0)) if llm_raw.get("updated_ts") else "未配置",
         "running": is_llm_running(),
+        "progress": get_llm_progress(),
+        "recent_errors": recent_llm_errors,
     }
 
     return JSONResponse(
@@ -575,6 +616,8 @@ async def api_admin_save_llm(payload: dict[str, Any] = Body(...)):
         batch_size=payload.get("batch_size"),
         concurrency=payload.get("concurrency"),
     )
+    if saved.get("enabled"):
+        _llm_wake_event.set()
     return {
         "ok": True,
         "enabled": saved["enabled"],
