@@ -19,7 +19,7 @@ from bs4 import BeautifulSoup
 
 from app.classifier import extract_price
 from app.config import HTTP_HEADERS
-from app.db import find_local_price_peers, get_cached_benchmark, save_cached_benchmark
+from app.db import find_local_price_peers, get_cached_benchmark, get_proxy_config, save_cached_benchmark
 
 PRICE_LEVELS = ("神价闭眼冲", "好价值得买", "行情平价", "偏贵不值")
 
@@ -296,19 +296,24 @@ async def fetch_price_benchmark(
         ext_retail = cached.get("ext_retail") or []
         ext_secondhand = cached.get("ext_secondhand") or []
     else:
-        async with httpx.AsyncClient(headers=HTTP_HEADERS, follow_redirects=True, timeout=12.0) as client:
+        default_proxy = (get_proxy_config().get("default_proxy") or "").strip() or None
+        direct_kwargs: dict[str, Any] = {"headers": HTTP_HEADERS, "follow_redirects": True, "timeout": 12.0, "trust_env": False}
+        sov_kwargs = dict(direct_kwargs)
+        if default_proxy:
+            sov_kwargs["proxy"] = default_proxy
+
+        async with httpx.AsyncClient(**direct_kwargs) as c_direct, httpx.AsyncClient(**sov_kwargs) as c_sov:
             ext_retail, ext_secondhand = await asyncio.gather(
-                _query_manmanbuy_discounts(client, clean_name, core_tokens),
-                _query_sov2ex_secondhand(client, clean_name, core_tokens),
+                _query_manmanbuy_discounts(c_direct, clean_name, core_tokens),
+                _query_sov2ex_secondhand(c_sov, clean_name, core_tokens),
             )
-            # Smart fallback: if full brand+model returned 0 results, retry with the alphanumeric model token (e.g. CZ880, AX3000T)
             model_tokens = [tok for tok in core_tokens if re.search(r"[A-Za-z]\d|\d[A-Za-z]", tok)]
             if model_tokens and (not ext_retail or not ext_secondhand):
                 mt = model_tokens[0]
                 if mt.lower() != clean_name.lower():
                     f_ret, f_sec = await asyncio.gather(
-                        _query_manmanbuy_discounts(client, mt, [mt]) if not ext_retail else asyncio.sleep(0, result=[]),
-                        _query_sov2ex_secondhand(client, mt, [mt]) if not ext_secondhand else asyncio.sleep(0, result=[]),
+                        _query_manmanbuy_discounts(c_direct, mt, [mt]) if not ext_retail else asyncio.sleep(0, result=[]),
+                        _query_sov2ex_secondhand(c_sov, mt, [mt]) if not ext_secondhand else asyncio.sleep(0, result=[]),
                     )
                     if not ext_retail:
                         ext_retail = f_ret

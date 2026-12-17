@@ -1061,6 +1061,84 @@ def save_llm_config(
     return get_llm_config()
 
 
+DEFAULT_PROXY_MODES: dict[str, str] = {
+    "v2ex_all4all": "default",
+    "v2ex_deals": "default",
+    "v2ex_hardware": "default",
+    "nodeseek": "default",
+}
+
+
+def get_proxy_config() -> dict[str, Any]:
+    with get_conn() as conn:
+        row = conn.execute("SELECT value_json, updated_ts FROM app_settings WHERE key = 'proxy_config'").fetchone()
+    cfg: dict[str, Any] = {
+        "default_proxy": "",
+        "source_modes": dict(DEFAULT_PROXY_MODES),
+        "source_custom": {},
+        "updated_ts": 0,
+    }
+    if row:
+        try:
+            saved = json.loads(row["value_json"] or "{}")
+            if isinstance(saved, dict):
+                cfg["default_proxy"] = str(saved.get("default_proxy") or "").strip()
+                modes = dict(DEFAULT_PROXY_MODES)
+                if isinstance(saved.get("source_modes"), dict):
+                    modes.update(saved["source_modes"])
+                cfg["source_modes"] = modes
+                if isinstance(saved.get("source_custom"), dict):
+                    cfg["source_custom"] = saved["source_custom"]
+            cfg["updated_ts"] = row["updated_ts"] or 0
+        except Exception:
+            pass
+    return cfg
+
+
+def save_proxy_config(
+    *,
+    default_proxy: Optional[str] = None,
+    source_id: Optional[str] = None,
+    mode: Optional[str] = None,
+    custom_proxy: Optional[str] = None,
+) -> dict[str, Any]:
+    cfg = get_proxy_config()
+    cfg.pop("updated_ts", None)
+    if default_proxy is not None:
+        cfg["default_proxy"] = default_proxy.strip()
+    if source_id:
+        if mode in ("direct", "default", "custom"):
+            cfg["source_modes"][source_id] = mode
+        if custom_proxy is not None:
+            cfg["source_custom"][source_id] = custom_proxy.strip()
+
+    now = int(time.time())
+    with get_conn() as conn:
+        conn.execute(
+            """
+            INSERT INTO app_settings (key, value_json, updated_ts)
+            VALUES ('proxy_config', ?, ?)
+            ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_ts = excluded.updated_ts
+            """,
+            (json.dumps(cfg, ensure_ascii=False), now),
+        )
+    return get_proxy_config()
+
+
+def resolve_source_proxy(source_id: str) -> Optional[str]:
+    """Return effective proxy URL for a given source_id, or None for direct connection."""
+    cfg = get_proxy_config()
+    mode = cfg["source_modes"].get(source_id, "direct")
+    if mode == "direct":
+        return None
+    if mode == "custom":
+        url = (cfg["source_custom"].get(source_id) or "").strip()
+        return url or None
+    # mode == "default"
+    url = (cfg.get("default_proxy") or "").strip()
+    return url or None
+
+
 def get_credential(source_id: str) -> dict[str, Any]:
     with get_conn() as conn:
         row = conn.execute(

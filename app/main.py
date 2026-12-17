@@ -7,6 +7,7 @@ from collections import defaultdict
 from contextlib import asynccontextmanager
 from typing import Any, Optional
 
+import httpx
 from fastapi import Body, Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse
@@ -32,8 +33,10 @@ from app.config import (
     CATEGORY_MAP,
     CREDENTIAL_SOURCE_MAP,
     CREDENTIAL_SOURCES,
+    HTTP_HEADERS,
     MANUAL_PORTALS,
     REFRESH_INTERVAL_MINUTES,
+    SOURCE_MAP,
     SOURCES,
     STATIC_DIR,
     TEMPLATES_DIR,
@@ -47,6 +50,7 @@ from app.db import (
     get_credential,
     get_item_by_id,
     get_llm_config,
+    get_proxy_config,
     get_related_items,
     get_stats,
     get_user_vote,
@@ -57,6 +61,7 @@ from app.db import (
     reset_source_content_flag,
     save_credential,
     save_llm_config,
+    save_proxy_config,
 )
 from app.llm import (
     DEAL_TYPES,
@@ -195,7 +200,7 @@ app.mount("/static", CachedStaticFiles(directory=str(STATIC_DIR)), name="static"
 templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
 templates.env.filters["reltime"] = _format_rel_time
 
-ASSET_VERSION = "20261217o"
+ASSET_VERSION = "20261217p"
 VISITOR_COOKIE_NAME = "binlog_vid"
 _comment_rate: dict[str, list[float]] = defaultdict(list)
 
@@ -560,13 +565,15 @@ async def api_admin_overview():
             }
         )
 
+    proxy_cfg = get_proxy_config()
     all_sources = []
     for s in SOURCES:
         run = stats["source_runs"].get(s["id"], {})
+        sid = s["id"]
         all_sources.append(
             {
                 **s,
-                "count": stats["source_counts"].get(s["id"], 0),
+                "count": stats["source_counts"].get(sid, 0),
                 "status": run.get("status", "pending"),
                 "http_code": run.get("http_code", 0),
                 "latency_ms": run.get("latency_ms", 0),
@@ -574,6 +581,8 @@ async def api_admin_overview():
                 "saved_count": run.get("saved_count", 0),
                 "error_msg": run.get("error_msg", ""),
                 "last_run_rel": _format_rel_time(run.get("last_run_ts", 0)),
+                "proxy_mode": proxy_cfg["source_modes"].get(sid, "direct"),
+                "custom_proxy": proxy_cfg["source_custom"].get(sid, ""),
             }
         )
 
@@ -616,11 +625,66 @@ async def api_admin_overview():
             "crawling": _crawl_lock.locked(),
             "env_password_active": is_env_password_active(),
             "llm": llm_view,
+            "proxy": {
+                "default_proxy": proxy_cfg.get("default_proxy", ""),
+                "updated_rel": _format_rel_time(proxy_cfg.get("updated_ts", 0)) if proxy_cfg.get("updated_ts") else "未配置",
+            },
             "credentials": cred_items,
             "sources": all_sources,
         },
         headers={"Cache-Control": "no-store"},
     )
+
+
+@app.put("/api/admin/proxy", dependencies=[Depends(require_admin)])
+async def api_admin_save_proxy(payload: dict[str, Any] = Body(...)):
+    source_id = payload.get("source_id")
+    if source_id and source_id not in SOURCE_MAP:
+        raise HTTPException(status_code=404, detail="未知信源 ID")
+    mode = payload.get("mode")
+    if mode is not None and mode not in ("direct", "default", "custom"):
+        raise HTTPException(status_code=400, detail="代理模式必须为 direct / default / custom")
+
+    for url_val in (payload.get("default_proxy"), payload.get("custom_proxy")):
+        if isinstance(url_val, str) and url_val.strip():
+            low = url_val.strip().lower()
+            if not low.startswith(("http://", "https://", "socks5://", "socks5h://")):
+                raise HTTPException(status_code=400, detail="代理地址必须以 http://、https:// 或 socks5:// 开头")
+
+    saved = save_proxy_config(
+        default_proxy=payload.get("default_proxy") if "default_proxy" in payload else None,
+        source_id=source_id,
+        mode=mode,
+        custom_proxy=payload.get("custom_proxy") if "custom_proxy" in payload else None,
+    )
+    return {"ok": True, "default_proxy": saved.get("default_proxy", "")}
+
+
+@app.post("/api/admin/proxy/test", dependencies=[Depends(require_admin)])
+async def api_admin_test_proxy(payload: dict[str, Any] = Body(...)):
+    proxy_url = str(payload.get("proxy_url") or "").strip()
+    target_url = str(payload.get("target_url") or "https://www.v2ex.com/api/nodes/show.json?name=deals").strip()
+    if proxy_url and not proxy_url.lower().startswith(("http://", "https://", "socks5://", "socks5h://")):
+        return {"ok": False, "error": "代理地址必须以 http://、https:// 或 socks5:// 开头"}
+
+    t0 = time.perf_counter()
+    try:
+        kwargs: dict[str, Any] = {"headers": HTTP_HEADERS, "follow_redirects": True, "timeout": 12.0, "trust_env": False}
+        if proxy_url:
+            kwargs["proxy"] = proxy_url
+        async with httpx.AsyncClient(**kwargs) as client:
+            r = await client.get(target_url)
+        ms = int((time.perf_counter() - t0) * 1000)
+        return {
+            "ok": r.status_code == 200,
+            "http_code": r.status_code,
+            "latency_ms": ms,
+            "message": f"连通成功 (HTTP {r.status_code} · {ms}ms)" if r.status_code == 200 else f"返回 HTTP {r.status_code}",
+        }
+    except Exception as exc:
+        ms = int((time.perf_counter() - t0) * 1000)
+        err = f"{type(exc).__name__}: {exc}" if str(exc) else f"{type(exc).__name__}: 代理连接失败或超时"
+        return {"ok": False, "latency_ms": ms, "error": err}
 
 
 @app.put("/api/admin/llm", dependencies=[Depends(require_admin)])

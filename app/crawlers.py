@@ -24,6 +24,7 @@ from app.db import (
     get_credential,
     get_items_needing_content,
     record_source_run,
+    resolve_source_proxy,
     update_item_content,
     upsert_items,
 )
@@ -451,7 +452,7 @@ async def fetch_bilibili_junk(client: httpx.AsyncClient) -> tuple[int, list[dict
         r = await client.get(url, headers=api_hdrs, timeout=15.0)
         last_code = r.status_code
         if r.status_code == 412:
-            raise AuthRequiredError("B站搜索触发 412 风控，请在「凭证」面板填写登录后的 B站 Cookie (含 SESSDATA/buvid3)", 412)
+            raise AuthRequiredError("B站搜索触发 412 风控，请在管理后台填写登录后的 B站 Cookie (含 SESSDATA/buvid3)", 412)
         if r.status_code != 200:
             continue
         body = r.json()
@@ -629,7 +630,7 @@ async def fetch_chiphell(client: httpx.AsyncClient) -> tuple[int, list[dict[str,
     """Crawl Chiphell using user-supplied browser Cookie + matching User-Agent (never bypasses WAF)."""
     cred = get_credential("chiphell")
     if not cred.get("cookie"):
-        raise AuthRequiredError("尚未配置 Chiphell Cookie：请点击右上角「凭证」填入个人 Cookie 及同浏览器 UA", 0)
+        raise AuthRequiredError("尚未配置 Chiphell Cookie：请在管理后台填入个人 Cookie 及同浏览器 UA", 0)
 
     fids_raw = (cred.get("extra") or {}).get("fids") or "2"
     fids = [f.strip() for f in re.split(r"[,，\s]+", str(fids_raw)) if f.strip().isdigit()][:5]
@@ -1012,6 +1013,19 @@ async def fetch_item_detail_body(client: httpx.AsyncClient, item: dict[str, Any]
     return ""
 
 
+def _make_source_client(source_id: str, timeout: float = 18.0) -> httpx.AsyncClient:
+    proxy_url = resolve_source_proxy(source_id)
+    kwargs: dict[str, Any] = {
+        "headers": HTTP_HEADERS,
+        "follow_redirects": True,
+        "timeout": timeout,
+        "trust_env": False,
+    }
+    if proxy_url:
+        kwargs["proxy"] = proxy_url
+    return httpx.AsyncClient(**kwargs)
+
+
 async def enrich_missing_contents(
     limit: int = 20,
     source_id: str | None = None,
@@ -1025,19 +1039,23 @@ async def enrich_missing_contents(
 
     sem = asyncio.Semaphore(3)
     enriched = 0
+    # Create one per-source client so each source respects its own proxy rule
+    source_ids = {t.get("source_id") or "" for t in targets}
+    clients: dict[str, httpx.AsyncClient] = {sid: _make_source_client(sid, timeout=15.0) for sid in source_ids}
 
-    async with httpx.AsyncClient(headers=HTTP_HEADERS, follow_redirects=True, timeout=15.0) as client:
+    try:
         # Warm up Enshan session once if any Enshan item is in batch
-        if any(t.get("source_id") == "right_enshan" for t in targets):
+        if "right_enshan" in clients:
             try:
                 ehdrs = _build_cred_headers(get_credential("right_enshan"), referer="https://www.right.com.cn/forum/forum.php")
-                await client.get("https://www.right.com.cn/forum/forum.php", headers=ehdrs, timeout=10.0)
+                await clients["right_enshan"].get("https://www.right.com.cn/forum/forum.php", headers=ehdrs, timeout=10.0)
             except Exception:
                 pass
 
         async def _worker(row: dict[str, Any]) -> bool:
             async with sem:
-                body = await fetch_item_detail_body(client, row)
+                cli = clients[row.get("source_id") or ""]
+                body = await fetch_item_detail_body(cli, row)
                 await asyncio.sleep(0.2)
                 if body:
                     pt, pc = extract_price(row.get("title") or "", summary=body)
@@ -1051,12 +1069,13 @@ async def enrich_missing_contents(
                     )
                     update_item_content(row["id"], body, price_text=pt, price_cny=pc, tags=tags, junk_score=score)
                     return True
-                # Mark as attempted with existing summary so we don't spin infinitely on unreachable posts
                 update_item_content(row["id"], row.get("summary") or "")
                 return False
 
         flags = await asyncio.gather(*(_worker(r) for r in targets))
         enriched = sum(1 for ok in flags if ok)
+    finally:
+        await asyncio.gather(*(c.aclose() for c in clients.values()), return_exceptions=True)
 
     return {"checked": len(targets), "enriched": enriched}
 
@@ -1065,12 +1084,12 @@ async def crawl_all_sources(source_ids: list[str] | None = None, enrich_limit: i
     targets = source_ids or list(SOURCE_MAP.keys())
     sem = asyncio.Semaphore(5)
 
-    async def _bounded(client: httpx.AsyncClient, sid: str):
+    async def _bounded(sid: str):
         async with sem:
-            return await crawl_single_source(client, sid)
+            async with _make_source_client(sid, timeout=18.0) as client:
+                return await crawl_single_source(client, sid)
 
-    async with httpx.AsyncClient(headers=HTTP_HEADERS, follow_redirects=True, timeout=18.0) as client:
-        results = await asyncio.gather(*(_bounded(client, sid) for sid in targets))
+    results = await asyncio.gather(*(_bounded(sid) for sid in targets))
 
     if enrich_limit > 0:
         sid_filter = targets[0] if len(targets) == 1 else None

@@ -18,6 +18,13 @@
     btnEnrichBody: $("#btnEnrichBody"),
     btnLlmClearKey: $("#btnLlmClearKey"),
     llmFeedback: $("#llmFeedback"),
+    proxyForm: $("#proxyForm"),
+    defaultProxyInput: $("#defaultProxyInput"),
+    proxyUpdatedRel: $("#proxyUpdatedRel"),
+    btnProxySave: $("#btnProxySave"),
+    btnProxyTest: $("#btnProxyTest"),
+    btnProxyClear: $("#btnProxyClear"),
+    proxyFeedback: $("#proxyFeedback"),
     credGrid: $("#credGrid"),
     sourceTableBody: $("#sourceTableBody"),
     btnCrawlAll: $("#btnCrawlAll"),
@@ -125,6 +132,10 @@
   }
 
   function renderSourceTable(sources) {
+    // Skip re-rendering table if user is actively typing inside a custom proxy input
+    if (document.activeElement && els.sourceTableBody.contains(document.activeElement) && document.activeElement.tagName === "INPUT") {
+      return;
+    }
     els.sourceTableBody.innerHTML = sources
       .map((s) => {
         const stCls = s.status === "ok" ? "src-status-ok" : "src-status-err";
@@ -139,13 +150,28 @@
         const errLine = s.error_msg
           ? `<div style="font-size:11px;color:var(--accent-copper);margin-top:2px">${escHtml(s.error_msg)}</div>`
           : "";
+        const pm = s.proxy_mode || "direct";
+        const customVisible = pm === "custom" ? "" : "hidden";
         return `
-          <tr>
+          <tr data-src-row="${escHtml(s.id)}">
             <td>
               <div style="font-weight:600">${escHtml(s.name)}</div>
               ${errLine}
             </td>
             <td><span class="hw-tag">${escHtml(s.kind)}</span></td>
+            <td style="min-width:190px">
+              <div class="proxy-cell">
+                <select class="mini-select" data-proxy-mode="${escHtml(s.id)}" aria-label="${escHtml(s.name)}代理模式">
+                  <option value="direct" ${pm === "direct" ? "selected" : ""}>直连</option>
+                  <option value="default" ${pm === "default" ? "selected" : ""}>默认代理</option>
+                  <option value="custom" ${pm === "custom" ? "selected" : ""}>独立代理</option>
+                </select>
+                <div class="proxy-custom-wrap" data-custom-wrap="${escHtml(s.id)}" ${customVisible}>
+                  <input class="cred-input proxy-custom-input" type="text" data-custom-input="${escHtml(s.id)}" value="${escHtml(s.custom_proxy || "")}" placeholder="http:// 或 socks5://...">
+                  <button type="button" class="btn" style="height:26px;font-size:11px;padding:0 7px" data-save-custom-proxy="${escHtml(s.id)}">存</button>
+                </div>
+              </div>
+            </td>
             <td class="mono-cell ${stCls}">${escHtml(stText)}</td>
             <td class="mono-cell">${s.count} / ${s.fetched_count}</td>
             <td class="mono-cell">${escHtml(s.last_run_rel)}</td>
@@ -233,6 +259,11 @@
       const okCount = data.sources.filter((s) => s.status === "ok").length;
       els.adminSummary.textContent = `${okCount}/${data.sources.length} 源在线 · ${data.total} 条 · AI 已析 ${data.ai_done} 条`;
       renderLlmPanel(data);
+      const px = data.proxy || {};
+      if (document.activeElement !== els.defaultProxyInput) {
+        els.defaultProxyInput.value = px.default_proxy || "";
+      }
+      els.proxyUpdatedRel.textContent = px.default_proxy ? `已配置 · ${px.updated_rel}` : "未配置（直连）";
       renderCredentials(data.credentials);
       renderSourceTable(data.sources);
     } catch {
@@ -446,8 +477,109 @@
     }
   });
 
-  // Single-source crawl
+  // Global default proxy events
+  els.proxyForm.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    els.btnProxySave.disabled = true;
+    els.proxyFeedback.hidden = true;
+    try {
+      const res = await apiFetch("/api/admin/proxy", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ default_proxy: els.defaultProxyInput.value.trim() }),
+      });
+      const data = await res.json();
+      els.proxyFeedback.hidden = false;
+      if (!res.ok) {
+        els.proxyFeedback.className = "cred-feedback is-err";
+        els.proxyFeedback.textContent = data.detail || "保存失败";
+      } else {
+        els.proxyFeedback.className = "cred-feedback is-ok";
+        els.proxyFeedback.textContent = data.default_proxy
+          ? `默认代理已保存：${data.default_proxy}（可在下方点击对应信源的「单独采集」验证）`
+          : "已清空默认代理，全部信源回落直连";
+        showToast("默认代理已保存");
+        await loadOverview();
+      }
+    } finally {
+      els.btnProxySave.disabled = false;
+    }
+  });
+
+  els.btnProxyTest.addEventListener("click", async () => {
+    els.btnProxyTest.disabled = true;
+    els.btnProxyTest.textContent = "测试中...";
+    els.proxyFeedback.hidden = true;
+    try {
+      const res = await apiFetch("/api/admin/proxy/test", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ proxy_url: els.defaultProxyInput.value.trim() }),
+      });
+      const data = await res.json();
+      els.proxyFeedback.hidden = false;
+      if (data.ok) {
+        els.proxyFeedback.className = "cred-feedback is-ok";
+        els.proxyFeedback.textContent = `V2EX 代理测试通过 · ${data.message}`;
+      } else {
+        els.proxyFeedback.className = "cred-feedback is-err";
+        els.proxyFeedback.textContent = `代理测试失败：${data.error || data.message}`;
+      }
+    } finally {
+      els.btnProxyTest.disabled = false;
+      els.btnProxyTest.textContent = "测试连 V2EX";
+    }
+  });
+
+  els.btnProxyClear.addEventListener("click", async () => {
+    els.defaultProxyInput.value = "";
+    await apiFetch("/api/admin/proxy", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ default_proxy: "" }),
+    });
+    showToast("已清除默认代理");
+    await loadOverview();
+  });
+
+  // Per-source proxy mode change
+  els.sourceTableBody.addEventListener("change", async (e) => {
+    const sel = e.target.closest("[data-proxy-mode]");
+    if (!sel) return;
+    const sid = sel.dataset.proxyMode;
+    const mode = sel.value;
+    const wrap = els.sourceTableBody.querySelector(`[data-custom-wrap="${sid}"]`);
+    if (wrap) wrap.hidden = mode !== "custom";
+    if (mode !== "custom") {
+      const res = await apiFetch("/api/admin/proxy", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ source_id: sid, mode }),
+      });
+      if (res.ok) showToast(`${sid} 已切换为「${mode === "default" ? "默认代理" : "直连"}」`);
+    }
+  });
+
+  // Single-source crawl + save custom proxy
   els.sourceTableBody.addEventListener("click", async (e) => {
+    const savePxBtn = e.target.closest("[data-save-custom-proxy]");
+    if (savePxBtn) {
+      const sid = savePxBtn.dataset.saveCustomProxy;
+      const inp = els.sourceTableBody.querySelector(`[data-custom-input="${sid}"]`);
+      const custom_proxy = inp ? inp.value.trim() : "";
+      const res = await apiFetch("/api/admin/proxy", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ source_id: sid, mode: "custom", custom_proxy }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        showToast(data.detail || "代理地址格式不正确");
+      } else {
+        showToast(`${sid} 独立代理已保存`);
+      }
+      return;
+    }
     const btn = e.target.closest("[data-crawl-one]");
     if (!btn) return;
     const sid = btn.dataset.crawlOne;

@@ -128,26 +128,52 @@
       </div>
     </section>
 
-    <!-- Section 2: All 16 Sources Telemetry & Single Crawl -->
+    <!-- Section 3: All 16 Sources Telemetry, Proxy Routing & Single Crawl -->
     <section class="admin-section">
       <div class="admin-section-head">
-        <h2>全量信源监控与单源调度</h2>
-        <span class="admin-section-sub">查看每个信源的真实 HTTP 状态、延迟、入库量与报错诊断，支持按单源触发采集。</span>
+        <h2>全量信源监控、代理分流与单源调度</h2>
+        <span class="admin-section-sub">支持配置默认代理服务器，也可为任意单个信源单独指定代理（HTTP / SOCKS5）或直连。</span>
       </div>
+
+      <!-- Global Default Proxy Bar -->
+      <form class="cred-card proxy-bar" id="proxyForm" style="background:var(--bg-surface);margin-bottom:12px">
+        <div class="proxy-bar-row">
+          <div style="flex:1;min-width:240px">
+            <div class="cred-label-row">
+              <label for="defaultProxyInput">默认代理服务器（V2EX / NodeSeek / Sov2ex 二手比价默认走此代理；国内站默认直连）</label>
+              <span id="proxyUpdatedRel">未配置</span>
+            </div>
+            <input
+              class="cred-input"
+              id="defaultProxyInput"
+              type="text"
+              placeholder="例如：http://10.0.104.x:7890 或 socks5://10.0.104.x:1080（留空则全站直连）"
+            >
+          </div>
+          <div class="proxy-bar-btns">
+            <button type="submit" class="btn btn-primary" id="btnProxySave">保存默认代理</button>
+            <button type="button" class="btn" id="btnProxyTest">测试连 V2EX</button>
+            <button type="button" class="btn" id="btnProxyClear">清除</button>
+          </div>
+        </div>
+        <div class="cred-feedback" id="proxyFeedback" hidden></div>
+      </form>
+
       <div class="feed-board admin-table-wrap">
         <table class="admin-table">
           <thead>
             <tr>
               <th>信源</th>
               <th>协议</th>
+              <th>代理路由</th>
               <th>状态 / 延迟</th>
-              <th>库内 / 本次命中</th>
+              <th>库内 / 命中</th>
               <th>上次运行</th>
               <th>操作</th>
             </tr>
           </thead>
           <tbody id="sourceTableBody">
-            <tr><td colspan="6" style="text-align:center;color:var(--ink-muted)">加载中...</td></tr>
+            <tr><td colspan="7" style="text-align:center;color:var(--ink-muted)">加载中...</td></tr>
           </tbody>
         </table>
       </div>

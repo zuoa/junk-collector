@@ -1432,6 +1432,37 @@ kbd {
 }
 .pv-evidence-list a:hover { color: var(--accent-pcb); text-decoration: underline; }
 
+/* Admin Proxy Routing Controls */
+.proxy-bar-row {
+  display: flex;
+  align-items: flex-end;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+.proxy-bar-btns {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.proxy-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.proxy-custom-wrap {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.proxy-custom-wrap[hidden] { display: none; }
+.proxy-custom-input {
+  height: 26px;
+  padding: 2px 7px;
+  font-size: 11px;
+  min-width: 150px;
+}
+
 .saved-item {
   display: flex;
   align-items: flex-start;
