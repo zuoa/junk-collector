@@ -765,6 +765,7 @@ async def api_admin_save_credential(source_id: str, payload: dict[str, Any] = Bo
     # When user adds/updates a Bilibili SESSDATA cookie, re-queue existing Bilibili items lacking Chinese subtitles
     if source_id == "bilibili_junk" and "SESSDATA=" in (saved.get("cookie") or ""):
         reset_count = reset_source_content_flag("bilibili_junk", missing_marker="【视频中文字幕")
+        reset_count += reset_source_content_flag("bilibili_retro", missing_marker="【视频中文字幕")
     return {
         "ok": True,
         "source_id": source_id,

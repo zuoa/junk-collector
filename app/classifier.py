@@ -45,9 +45,10 @@ HARDWARE_KEYWORDS = (
     "交换机", "poe", "光猫", "猫棒", "2.5g", "万兆", "10g", "sfp", "wifi6", "wifi7", "mesh",
     "telnet", "ssh", "ttl", "uboot", "breed", "刷机", "救砖", "固件", "拆机", "魔改",
     "工控机", "准系统", "小主机", "迷你主机", "mini pc", "minipc", "瘦客户机", "tinyminimicro",
-    "n100", "n150", "n95", "n97", "n305", "j4125", "j1900", "n5105", "n6005", "i226", "rtl8125",
+    "n100", "n150", "n95", "n97", "n305", "j4125", "j1900", "j6412", "n5105", "n6005", "i226", "rtl8125",
+    "rk3399", "rk3566", "rk3568", "rk3588", "云终端", "硬改", "梅林", "istoreos", "老旗舰", "复古掌机", "开源掌机",
     "开发板", "树莓派", "raspberry", "香橙派", "orangepi", "esp32", "stm32", "单片机", "risc-v",
-    "arm", "sbc", "homelab", "机柜", "服务器", "至强", "xeon", "ecc", "epyc", "ipmi", "bmc",
+    "arm", "sbc", "homelab", "机柜", "服务器", "至强", "xeon", "ecc", "epyc", "ipmi", "bmc", "supermicro", "nvdimm",
     # PC DIY 配件
     "cpu", "处理器", "主板", "显卡", "gpu", "rtx", "gtx", "rx ", "radeon", "amd", "intel",
     "锐龙", "酷睿", "ryzen", "ultra", "内存", "ddr4", "ddr5", "固态", "ssd", "nvme", "m.2",
@@ -98,8 +99,9 @@ SECONDHAND_KWS = (
 
 # Tag rules: (display_tag, tuple_of_match_keywords)
 TAG_RULES = [
-    ("矿渣", ("矿渣", "玩客云", "斐讯", "蜗牛", "网心云", "京东云", "魔百盒")),
-    ("OpenWrt", ("openwrt", "immortalwrt", "padavan", "breed", "uboot", "刷wrt")),
+    ("矿渣", ("矿渣", "玩客云", "斐讯", "蜗牛", "网心云", "京东云", "魔百盒", "oes", "rk3399", "rk3568", "rk3588")),
+    ("瘦客户机", ("瘦客户机", "云终端", "thin client", "tinyminimicro", "hp t6", "hp t7", "wyse", "j6412")),
+    ("OpenWrt", ("openwrt", "immortalwrt", "padavan", "breed", "uboot", "刷wrt", "梅林", "istoreos")),
     ("软路由", ("软路由", "routeros", "爱快", "ikuai", "i226", "双网口", "多网口", "旁路由")),
     ("NAS", ("nas", "群晖", "飞牛", "fnos", "unraid", "私有云", "盘位", "黑群")),
     ("小主机", ("小主机", "迷你主机", "mini pc", "minipc", "准系统", "工控机", "tinyminimicro", "mac mini")),
@@ -179,7 +181,11 @@ def is_relevant_electronics(source_id: str, title: str, summary: str = "") -> bo
     combined = f"{title} {summary[:200]}".lower()
 
     # Dedicated hardware/digital sources pass unless explicitly junk/announcement
-    if source_id in ("smzdm_digital", "expreview", "sth", "cnx_software", "liliputing", "v2ex_hardware", "chiphell"):
+    if source_id in (
+        "smzdm_digital", "expreview", "sth", "sth_deals", "cnx_software", "liliputing",
+        "v2ex_hardware", "chiphell", "lajilao_top", "fnnas_hardware", "koolcenter",
+        "hackaday", "retro_handhelds", "retro_revival",
+    ):
         return True
 
     # Reject obvious non-electronics noise
@@ -200,15 +206,19 @@ def is_relevant_electronics(source_id: str, title: str, summary: str = "") -> bo
             return False
         return True
 
-    # 图拉丁吧: keep DIY/hardware/bargain posts, drop off-topic water posts without hardware terms
-    if source_id == "tieba_tuba":
+    # 图拉丁吧 & 贴吧垃圾佬/瘦客户机/软路由/NAS/洋垃圾手机: keep DIY/hardware/secondhand posts, drop off-topic water/spam
+    if source_id in ("tieba_tuba", "tieba_junk_bars"):
         if _any_kw(HARDWARE_KEYWORDS, combined):
             return True
-        tuba_extra = ("配置", "装机", "图吧", "预算", "主机", "二手", "闲鱼", "翻车", "捡漏", "矿卡", "寨板", "整机", "散热", "跑分", "超频")
+        tuba_extra = (
+            "配置", "装机", "图吧", "预算", "主机", "二手", "闲鱼", "翻车", "捡漏", "矿卡", "寨板",
+            "整机", "散热", "跑分", "超频", "准系统", "索尼", "xzp", "lg", "pixel", "三星", "老旗舰",
+            "瘦客户机", "云终端", "交易", "明盘", "包邮", "出 ", "出一", "收个",
+        )
         return _any_kw(tuba_extra, combined)
 
     # B站视频搜索: require strong hardware/electronics keyword in title or description (filters out unrelated drama clips containing "垃圾")
-    if source_id == "bilibili_junk":
+    if source_id in ("bilibili_junk", "bilibili_retro"):
         return _any_kw(HARDWARE_KEYWORDS, combined)
 
     # Broad feeds (SMZDM post/haitao, IT之家, NodeSeek, V2EX all4all/deals) require hardware keyword match
@@ -229,8 +239,28 @@ def classify_category(source_id: str, title: str, summary: str = "", price_cny: 
     text = f"{title} {summary[:160]}".lower()
     t_low = title.lower()
 
-    if source_id in ("sth", "cnx_software", "liliputing", "smzdm_haitao"):
+    if source_id in ("sth", "sth_deals", "cnx_software", "liliputing", "smzdm_haitao", "retro_handhelds"):
         return "overseas"
+
+    if source_id in ("hackaday", "retro_revival"):
+        return "tinker"
+
+    if source_id == "lajilao_top":
+        if "出售" in summary or "开车" in summary or _any_kw(SECONDHAND_KWS, t_low):
+            return "secondhand"
+        if _any_kw(MINIPC_NAS_KWS, text):
+            return "minipc_nas"
+        return "tinker"
+
+    if source_id == "fnnas_hardware":
+        if _any_kw(TINKER_KWS, t_low):
+            return "tinker"
+        return "minipc_nas"
+
+    if source_id == "koolcenter":
+        if _any_kw(TINKER_KWS, text) or "固件" in text or "梅林" in text:
+            return "tinker"
+        return "minipc_nas"
 
     if source_id == "v2ex_all4all":
         return "secondhand"
@@ -242,11 +272,13 @@ def classify_category(source_id: str, title: str, summary: str = "", price_cny: 
             return "tinker"
         return "minipc_nas"
 
-    if source_id == "tieba_tuba":
+    if source_id in ("tieba_tuba", "tieba_junk_bars"):
         if _any_kw(SECONDHAND_KWS, t_low):
             return "secondhand"
-        if _any_kw(MINIPC_NAS_KWS, t_low):
+        if _any_kw(MINIPC_NAS_KWS, text):
             return "minipc_nas"
+        if _any_kw(TINKER_KWS, t_low):
+            return "tinker"
         return "diy_parts"
 
     if source_id == "chiphell":
@@ -256,7 +288,7 @@ def classify_category(source_id: str, title: str, summary: str = "", price_cny: 
             return "tinker"
         return "diy_parts"
 
-    if source_id == "bilibili_junk":
+    if source_id in ("bilibili_junk", "bilibili_retro"):
         if _any_kw(MINIPC_NAS_KWS, text):
             return "minipc_nas"
         if _any_kw(DIY_PARTS_KWS, t_low):
@@ -342,9 +374,9 @@ def compute_junk_score(
     score += min(hits * 9, 27)
 
     # Source signal boost
-    if source_id in ("smzdm_digital", "v2ex_all4all", "right_enshan", "tieba_tuba", "chiphell"):
+    if source_id in ("smzdm_digital", "v2ex_all4all", "right_enshan", "tieba_tuba", "tieba_junk_bars", "chiphell", "lajilao_top", "sth_deals"):
         score += 8
-    elif source_id in ("v2ex_deals", "bilibili_junk", "sth", "cnx_software"):
+    elif source_id in ("v2ex_deals", "bilibili_junk", "bilibili_retro", "sth", "cnx_software", "fnnas_hardware", "koolcenter", "hackaday"):
         score += 5
 
     # Community discussion heat

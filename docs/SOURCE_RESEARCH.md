@@ -35,6 +35,25 @@
 | **ServeTheHome (STH)** | 全球洋垃圾圣经（Project TinyMiniMicro 1L小主机、二手服务器、万兆交换机） | `https://www.servethehome.com/feed/` (官方 RSS) | 200 OK | 60 分钟 | 归类至「洋垃圾/海外」 |
 | **CNX Software** | 开源开发板、N100 软路由、廉价 ARM 盒子、嵌入式硬件 | `https://www.cnx-software.com/feed/` (官方 RSS) | 200 OK | 60 分钟 | 归类至「洋垃圾/海外」 |
 | **Liliputing** | 迷你主机、掌机、廉价折腾本与开源硬件 | `https://liliputing.com/feed/` (官方 RSS) | 200 OK | 60 分钟 | 归类至「洋垃圾/海外」 |
+| **垃圾佬点拓扑 (`lajilao.top`)** | 垂直电子垃圾社区：拆机板、手工硬改、开发板固件、二手出售与商家开车 | `forum.php?mod=guide&view=newthread` + 5 大核心子版块 (`fid=16,12,28,42,21`) | 200 OK，免登录直采 + 全文 `td.t_f` | 20 分钟 | 剔除违规/纠纷帖，保留拆解、硬改、开车与二手 |
+| **飞牛社区 · 老机/矿渣 NAS (`club.fnnas.com`)** | 老旧 PC、淘汰笔记本与 RK3568/RK3588 ARM 矿渣盒子刷飞牛 NAS 改造 | `fid=18`（硬件讨论）、`fid=36`（ARM公测）、`fid=25`（攻略分享） | 200 OK，免登录直采 + 全文 `td.t_f` | 20 分钟 | 预过滤纯求助/Bug 帖，配合 AI 质检留存硬核改造 |
+| **贴吧 · 垃圾佬/瘦客户机/软路由/NAS/洋垃圾手机** | 百元瘦客户机、二手准系统、老旗舰手机与 DIY 捡漏交流 | `tieba.baidu.com/mg/f/getFrsData` + `mg/p/getPbData` (JSON API) | 200 OK，实测免登录可直采（自动复用百度 Cookie） | 20 分钟 | 避开「矿渣吧」（实测为钢厂工业矿渣），精准抓 6 大高纯度吧 |
+| **酷友社 (`koolcenter.com`, 原 KoolShare)** | 华硕/网件老路由梅林改版固件、iStoreOS、EasePi 与硬件指南 | Discourse JSON API (`/c/30.json`, `/c/16.json`, `/c/72.json`, `/t/{id}.json`) | 200 OK，原生 JSON + 完整正文 | 30 分钟 | 排除纯售后问答分类 (`category_id=13,14,15,26,83`) |
+| **B站 · 老设备/洋垃圾/拆机复活** | 洋垃圾手机、瘦客户机改装、电子垃圾改造与老硬件复活实测视频 | B站搜索 API + Wbi 播放器中文字幕提取（共享 `bilibili_junk` Cookie） | 200 OK，填 `SESSDATA` 后可提全文字幕 | 25 分钟 | 硬件词库校验，滤除无关影视切片 |
+| **STH 论坛 · 企业退役车牌 (`Great Deals`)** | 全球 Homelab 垃圾佬第一企业级退役服务器、U.2 固态、万兆卡、$20 淘汰小主机爆料 | `forums.servethehome.com/index.php?forums/great-deals.8/index.rss` | 200 OK，每次 20 条 | 30 分钟 | 归类至「洋垃圾/海外」，配合后台代理按需切换 |
+| **Hackaday · 废旧硬件改造** | 绝版外设复活（如 Stadia 手柄改蓝牙）、老仪表改造、逆向与拆机 | `https://hackaday.com/feed/` (官方 RSS) | 200 OK | 60 分钟 | 归类至「刷机折腾」 |
+| **Retro Handhelds · 复古与开源掌机** | 百元开源掌机、老游戏机改装与怀旧硬件实测 | `https://retrohandhelds.gg/feed/` (官方 RSS) | 200 OK | 60 分钟 | 归类至「洋垃圾/海外」 |
+| **极客老机复活 (`pmOS / iFixit / Jeff Geerling`)** | postmarketOS（停产老手机刷原生 Linux）、iFixit 中文拆机、Jeff Geerling 硬件实验 | 聚合 3 个超低频高纯度 Atom/RSS 源 | 200 OK，自带长正文 | 60 分钟 | 归类至「刷机折腾」 |
+
+---
+
+### 二点五、同类开源项目调研与参考做法（2026）
+
+针对二手/老硬件捡垃圾聚合与监控，GitHub 开源社区目前形成了两类成熟范式：
+1. **单平台深度监控 + 多模态大模型质检**（如 `ai-goofish-monitor`、`xianyu-hunter`）：通过 Playwright 驱动真实浏览器盯紧闲鱼搜索流，用 LLM 识别“个人自用 vs 贩子/伊拉克成色”并推 Bark/Telegram。局限在于强绑定单一平台账号且容易触发风控。
+2. **多源 RSS/API 聚合 + 结构化比价（本项目路线）**：围绕老设备“发现可玩性 -> 看拆机/刷机教程 -> 查历史行情/二手锚点 -> 一键带商品名去闲鱼检索”的完整闭环，用免登录/可控凭证的 25 个垂直社区源做全天候雷达，配合 AI 剔除水帖/求助帖并联动慢慢买 + Sov2ex + 站内同款三层比价，既安全稳定，又能把“哪些老硬件值得折腾”与“什么价格算真便宜”合二为一。
+
+> 实测淘汰的候选源记录：贴吧「矿渣吧」实测为钢厂/煤矸石工业矿渣交易；Reddit (`r/homelabsales`, `r/minilab`) 匿名抓取触发 403/429 需 OAuth；`mydigit.cn` / `gebi1.com` 有前端验证门控；`bbs.histb.com` 近期广告贴占比偏高；`m.mysmth.net` 实测 502。以上均已主动剔除，保持全站信噪比。
 
 ---
 

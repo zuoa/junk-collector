@@ -19,7 +19,7 @@ def canonical_url(url: str) -> str:
     netloc = parsed.netloc.lower()
     path = parsed.path.rstrip("/") or "/"
     # Drop tracking fragments, keep query only for forum/search endpoints that need it
-    query = parsed.query if any(k in parsed.query for k in ("id=", "tid=", "p=", "node=")) else ""
+    query = parsed.query if any(k in parsed.query for k in ("id=", "tid=", "p=", "node=", "threads/")) else ""
     return urlunparse((scheme, netloc, path, "", query, ""))
 
 
