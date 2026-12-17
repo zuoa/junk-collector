@@ -1,0 +1,766 @@
+import hashlib
+import json
+import sqlite3
+import time
+from contextlib import contextmanager
+from typing import Any, Optional
+from urllib.parse import urlparse, urlunparse
+
+from app.config import DB_PATH
+
+
+def canonical_url(url: str) -> str:
+    """Normalize URL for stable deduplication."""
+    u = (url or "").strip()
+    if not u:
+        return ""
+    parsed = urlparse(u)
+    scheme = parsed.scheme or "https"
+    netloc = parsed.netloc.lower()
+    path = parsed.path.rstrip("/") or "/"
+    # Drop tracking fragments, keep query only for forum/search endpoints that need it
+    query = parsed.query if any(k in parsed.query for k in ("id=", "tid=", "p=", "node=")) else ""
+    return urlunparse((scheme, netloc, path, "", query, ""))
+
+
+def url_hash(url: str) -> str:
+    return hashlib.sha1(canonical_url(url).encode("utf-8")).hexdigest()
+
+
+@contextmanager
+def get_conn():
+    conn = sqlite3.connect(DB_PATH, timeout=15.0, check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    try:
+        yield conn
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def init_db() -> None:
+    with get_conn() as conn:
+        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("PRAGMA synchronous=NORMAL;")
+        conn.execute("PRAGMA temp_store=MEMORY;")
+
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS items (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                url_hash TEXT UNIQUE NOT NULL,
+                title TEXT NOT NULL,
+                url TEXT NOT NULL,
+                source_id TEXT NOT NULL,
+                source_name TEXT NOT NULL,
+                category TEXT NOT NULL,
+                price_text TEXT DEFAULT '',
+                price_cny REAL,
+                mall TEXT DEFAULT '',
+                summary TEXT DEFAULT '',
+                tags_json TEXT DEFAULT '[]',
+                image_url TEXT DEFAULT '',
+                author TEXT DEFAULT '',
+                replies INTEGER DEFAULT 0,
+                junk_score INTEGER DEFAULT 50,
+                published_ts INTEGER NOT NULL,
+                fetched_ts INTEGER NOT NULL
+            );
+            """
+        )
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_items_pub ON items(published_ts DESC);")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_items_cat_pub ON items(category, published_ts DESC);")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_items_src_pub ON items(source_id, published_ts DESC);")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_items_price ON items(price_cny);")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_items_score ON items(junk_score DESC, published_ts DESC);")
+
+        # FTS5 full-text index (unicode61 works smoothly for mixed CJK/ASCII tokens, combined with LIKE fallback for short Chinese substrings)
+        conn.execute(
+            """
+            CREATE VIRTUAL TABLE IF NOT EXISTS items_fts USING fts5(
+                title,
+                summary,
+                tags_text,
+                mall,
+                content='items',
+                content_rowid='id',
+                tokenize='unicode61'
+            );
+            """
+        )
+
+        # Source telemetry table
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS source_runs (
+                source_id TEXT PRIMARY KEY,
+                status TEXT NOT NULL,
+                http_code INTEGER DEFAULT 0,
+                latency_ms INTEGER DEFAULT 0,
+                fetched_count INTEGER DEFAULT 0,
+                saved_count INTEGER DEFAULT 0,
+                error_msg TEXT DEFAULT '',
+                last_run_ts INTEGER NOT NULL
+            );
+            """
+        )
+
+        # Local user-supplied credentials/cookies per source (stored locally only)
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS source_credentials (
+                source_id TEXT PRIMARY KEY,
+                cookie TEXT DEFAULT '',
+                user_agent TEXT DEFAULT '',
+                extra_json TEXT DEFAULT '{}',
+                updated_ts INTEGER NOT NULL
+            );
+            """
+        )
+
+        # Generic app settings (e.g. LLM provider config, stored locally only)
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS app_settings (
+                key TEXT PRIMARY KEY,
+                value_json TEXT NOT NULL,
+                updated_ts INTEGER NOT NULL
+            );
+            """
+        )
+
+        # Non-destructive column migrations for full content & LLM structured analysis
+        existing_cols = {row["name"] for row in conn.execute("PRAGMA table_info(items)").fetchall()}
+        migrations = [
+            ("content", "TEXT DEFAULT ''"),
+            ("content_fetched", "INTEGER DEFAULT 0"),
+            ("llm_status", "TEXT DEFAULT 'pending'"),
+            ("llm_analyzed_ts", "INTEGER DEFAULT 0"),
+            ("deal_type", "TEXT DEFAULT ''"),
+            ("hardware_json", "TEXT DEFAULT '[]'"),
+            ("ai_summary", "TEXT DEFAULT ''"),
+            ("ai_verdict", "TEXT DEFAULT ''"),
+            ("price_note", "TEXT DEFAULT ''"),
+            ("worth_stars", "INTEGER DEFAULT 0"),
+            ("llm_model", "TEXT DEFAULT ''"),
+            ("llm_error", "TEXT DEFAULT ''"),
+        ]
+        for col_name, col_def in migrations:
+            if col_name not in existing_cols:
+                conn.execute(f"ALTER TABLE items ADD COLUMN {col_name} {col_def};")
+
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_items_llm_status ON items(llm_status, published_ts DESC);")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_items_deal_type ON items(deal_type, published_ts DESC);")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_items_content_fetched ON items(content_fetched, published_ts DESC);")
+
+
+def upsert_items(rows: list[dict[str, Any]]) -> int:
+    """Insert or update crawled items and keep FTS5 synchronized. Returns newly inserted count."""
+    if not rows:
+        return 0
+    inserted = 0
+    now = int(time.time())
+    with get_conn() as conn:
+        for item in rows:
+            uh = url_hash(item["url"])
+            tags_list = item.get("tags") or []
+            tags_json = json.dumps(tags_list, ensure_ascii=False)
+            tags_text = " ".join(tags_list)
+            pub_ts = int(item.get("published_ts") or now)
+            # Clamp unreasonable future timestamps
+            if pub_ts > now + 3600:
+                pub_ts = now
+
+            existing = conn.execute(
+                "SELECT id, replies, price_text, content, content_fetched FROM items WHERE url_hash = ?", (uh,)
+            ).fetchone()
+            item_content = (item.get("content") or "")[:4000]
+            item_content_fetched = 1 if item.get("content_fetched") else 0
+            if existing:
+                # Refresh dynamic fields; backfill content if newly available
+                conn.execute(
+                    """
+                    UPDATE items
+                    SET replies = MAX(replies, ?),
+                        price_text = CASE WHEN price_text = '' THEN ? ELSE price_text END,
+                        price_cny = COALESCE(price_cny, ?),
+                        junk_score = MAX(junk_score, ?),
+                        content = CASE WHEN LENGTH(COALESCE(content, '')) < LENGTH(?) THEN ? ELSE content END,
+                        content_fetched = CASE WHEN content_fetched = 0 AND ? = 1 THEN 1 ELSE content_fetched END,
+                        fetched_ts = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        int(item.get("replies") or 0),
+                        item.get("price_text") or "",
+                        item.get("price_cny"),
+                        int(item.get("junk_score") or 50),
+                        item_content,
+                        item_content,
+                        item_content_fetched,
+                        now,
+                        existing["id"],
+                    ),
+                )
+            else:
+                cur = conn.execute(
+                    """
+                    INSERT INTO items (
+                        url_hash, title, url, source_id, source_name, category,
+                        price_text, price_cny, mall, summary, content, content_fetched,
+                        tags_json, image_url, author, replies, junk_score, published_ts, fetched_ts
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        uh,
+                        item["title"].strip(),
+                        item["url"].strip(),
+                        item["source_id"],
+                        item["source_name"],
+                        item["category"],
+                        item.get("price_text") or "",
+                        item.get("price_cny"),
+                        item.get("mall") or "",
+                        (item.get("summary") or "")[:360],
+                        item_content,
+                        item_content_fetched,
+                        tags_json,
+                        item.get("image_url") or "",
+                        item.get("author") or "",
+                        int(item.get("replies") or 0),
+                        int(item.get("junk_score") or 50),
+                        pub_ts,
+                        now,
+                    ),
+                )
+                row_id = cur.lastrowid
+                conn.execute(
+                    "INSERT INTO items_fts(rowid, title, summary, tags_text, mall) VALUES (?, ?, ?, ?, ?)",
+                    (
+                        row_id,
+                        item["title"].strip(),
+                        (item.get("summary") or "")[:360],
+                        tags_text,
+                        item.get("mall") or "",
+                    ),
+                )
+                inserted += 1
+
+        # Keep DB lean: prune items older than 30 days beyond 2500 rows
+        conn.execute(
+            """
+            DELETE FROM items
+            WHERE id NOT IN (
+                SELECT id FROM items ORDER BY published_ts DESC LIMIT 2500
+            )
+            """
+        )
+    return inserted
+
+
+def record_source_run(
+    source_id: str,
+    status: str,
+    http_code: int,
+    latency_ms: int,
+    fetched_count: int,
+    saved_count: int,
+    error_msg: str = "",
+) -> None:
+    now = int(time.time())
+    with get_conn() as conn:
+        conn.execute(
+            """
+            INSERT INTO source_runs (
+                source_id, status, http_code, latency_ms,
+                fetched_count, saved_count, error_msg, last_run_ts
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(source_id) DO UPDATE SET
+                status=excluded.status,
+                http_code=excluded.http_code,
+                latency_ms=excluded.latency_ms,
+                fetched_count=excluded.fetched_count,
+                saved_count=excluded.saved_count,
+                error_msg=excluded.error_msg,
+                last_run_ts=excluded.last_run_ts
+            """,
+            (source_id, status, http_code, latency_ms, fetched_count, saved_count, error_msg[:200], now),
+        )
+
+
+def _format_row(row: sqlite3.Row, include_content: bool = False) -> dict[str, Any]:
+    d = dict(row)
+    try:
+        d["tags"] = json.loads(d.pop("tags_json", "[]") or "[]")
+    except Exception:
+        d["tags"] = []
+    try:
+        d["hardware"] = json.loads(d.pop("hardware_json", "[]") or "[]")
+    except Exception:
+        d["hardware"] = []
+    if not include_content:
+        d.pop("content", None)
+    return d
+
+
+def query_items(
+    category: str = "all",
+    source_id: str = "",
+    deal_type: str = "",
+    q: str = "",
+    max_price: Optional[float] = None,
+    has_price_only: bool = False,
+    ai_only: bool = False,
+    sort: str = "latest",
+    limit: int = 50,
+    offset: int = 0,
+) -> dict[str, Any]:
+    where = []
+    params: list[Any] = []
+
+    if category and category != "all":
+        where.append("category = ?")
+        params.append(category)
+
+    if source_id:
+        where.append("source_id = ?")
+        params.append(source_id)
+
+    if deal_type:
+        where.append("deal_type = ?")
+        params.append(deal_type)
+
+    if ai_only:
+        where.append("llm_status = 'done'")
+
+    if max_price is not None and max_price > 0:
+        where.append("price_cny IS NOT NULL AND price_cny <= ?")
+        params.append(max_price)
+    elif has_price_only:
+        where.append("price_cny IS NOT NULL")
+
+    q_clean = (q or "").strip()
+    if q_clean:
+        tokens = [t for t in q_clean.split() if t][:5]
+        for tok in tokens:
+            like = f"%{tok}%"
+            where.append(
+                "(title LIKE ? OR summary LIKE ? OR content LIKE ? OR tags_json LIKE ? "
+                "OR hardware_json LIKE ? OR ai_summary LIKE ? OR deal_type LIKE ? OR mall LIKE ? OR source_name LIKE ?)"
+            )
+            params.extend([like] * 9)
+
+    where_sql = f"WHERE {' AND '.join(where)}" if where else ""
+
+    if sort == "score":
+        order_sql = "ORDER BY junk_score DESC, worth_stars DESC, published_ts DESC"
+    elif sort == "price_asc":
+        order_sql = "ORDER BY CASE WHEN price_cny IS NULL THEN 1 ELSE 0 END, price_cny ASC, published_ts DESC"
+    else:
+        order_sql = "ORDER BY published_ts DESC, id DESC"
+
+    with get_conn() as conn:
+        total = conn.execute(f"SELECT COUNT(*) FROM items {where_sql}", params).fetchone()[0]
+        rows = conn.execute(
+            f"""
+            SELECT id, url_hash, title, url, source_id, source_name, category,
+                   price_text, price_cny, price_note, mall, summary, tags_json,
+                   hardware_json, deal_type, ai_summary, ai_verdict, worth_stars,
+                   llm_status, llm_model,
+                   CASE WHEN LENGTH(COALESCE(content, '')) > 20 THEN 1 ELSE 0 END AS has_content,
+                   image_url, author, replies, junk_score, published_ts, fetched_ts
+            FROM items
+            {where_sql}
+            {order_sql}
+            LIMIT ? OFFSET ?
+            """,
+            [*params, limit, offset],
+        ).fetchall()
+
+    return {
+        "total": total,
+        "limit": limit,
+        "offset": offset,
+        "items": [_format_row(r, include_content=False) for r in rows],
+    }
+
+
+def get_item_by_id(item_id: int) -> Optional[dict[str, Any]]:
+    with get_conn() as conn:
+        row = conn.execute(
+            """
+            SELECT id, url_hash, title, url, source_id, source_name, category,
+                   price_text, price_cny, price_note, mall, summary, content, content_fetched,
+                   tags_json, hardware_json, deal_type, ai_summary, ai_verdict, worth_stars,
+                   llm_status, llm_model, llm_analyzed_ts,
+                   image_url, author, replies, junk_score, published_ts, fetched_ts
+            FROM items
+            WHERE id = ?
+            """,
+            (item_id,),
+        ).fetchone()
+    if not row:
+        return None
+    d = _format_row(row, include_content=True)
+    d["has_content"] = bool(len(d.get("content") or "") > 20)
+    return d
+
+
+def get_items_needing_content(limit: int = 20, source_id: Optional[str] = None) -> list[dict[str, Any]]:
+    where = ["content_fetched = 0"]
+    params: list[Any] = []
+    if source_id:
+        where.append("source_id = ?")
+        params.append(source_id)
+    with get_conn() as conn:
+        rows = conn.execute(
+            f"""
+            SELECT id, title, url, source_id, summary, price_text, price_cny, mall, replies
+            FROM items
+            WHERE {' AND '.join(where)}
+            ORDER BY published_ts DESC
+            LIMIT ?
+            """,
+            [*params, limit],
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def update_item_content(
+    item_id: int,
+    content: str,
+    *,
+    price_text: str = "",
+    price_cny: Optional[float] = None,
+    tags: Optional[list[str]] = None,
+    junk_score: Optional[int] = None,
+) -> None:
+    clean_content = (content or "").strip()[:4000]
+    with get_conn() as conn:
+        existing = conn.execute("SELECT summary, price_text, price_cny FROM items WHERE id = ?", (item_id,)).fetchone()
+        if not existing:
+            return
+        new_summary = existing["summary"]
+        if len(new_summary or "") < 40 and clean_content:
+            new_summary = clean_content.replace("\n", " ")[:240]
+        new_pt = existing["price_text"] or price_text
+        new_pc = existing["price_cny"] if existing["price_cny"] is not None else price_cny
+        if tags is not None:
+            conn.execute(
+                """
+                UPDATE items
+                SET content = ?, content_fetched = 1, summary = ?,
+                    price_text = ?, price_cny = ?,
+                    tags_json = ?, junk_score = MAX(junk_score, COALESCE(?, junk_score))
+                WHERE id = ?
+                """,
+                (clean_content, new_summary, new_pt, new_pc, json.dumps(tags, ensure_ascii=False), junk_score, item_id),
+            )
+        else:
+            conn.execute(
+                """
+                UPDATE items
+                SET content = ?, content_fetched = 1, summary = ?,
+                    price_text = ?, price_cny = ?
+                WHERE id = ?
+                """,
+                (clean_content, new_summary, new_pt, new_pc, item_id),
+            )
+
+
+def get_items_pending_llm(
+    limit: int = 15,
+    include_errors: bool = False,
+    item_ids: Optional[list[int]] = None,
+) -> list[dict[str, Any]]:
+    with get_conn() as conn:
+        if item_ids:
+            placeholders = ",".join("?" for _ in item_ids)
+            rows = conn.execute(
+                f"""
+                SELECT id, title, url, source_id, source_name, category,
+                       price_text, price_cny, mall, summary, content, content_fetched, replies
+                FROM items
+                WHERE id IN ({placeholders})
+                ORDER BY published_ts DESC
+                """,
+                item_ids,
+            ).fetchall()
+        else:
+            statuses = ("pending", "error") if include_errors else ("pending",)
+            placeholders = ",".join("?" for _ in statuses)
+            rows = conn.execute(
+                f"""
+                SELECT id, title, url, source_id, source_name, category,
+                       price_text, price_cny, mall, summary, content, content_fetched, replies
+                FROM items
+                WHERE llm_status IN ({placeholders})
+                ORDER BY published_ts DESC
+                LIMIT ?
+                """,
+                [*statuses, limit],
+            ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def save_item_llm_analysis(item_id: int, analysis: dict[str, Any], model_name: str) -> None:
+    now = int(time.time())
+    hardware = analysis.get("hardware") or []
+    tags = analysis.get("tags") or []
+    deal_type = (analysis.get("deal_type") or "").strip()[:16]
+    ai_summary = (analysis.get("one_liner") or "").strip()[:160]
+    ai_verdict = (analysis.get("verdict") or "").strip()[:200]
+    price_note = (analysis.get("price_note") or "").strip()[:80]
+    worth_stars = max(1, min(5, int(analysis.get("worth_stars") or 3)))
+    junk_score = max(1, min(100, int(analysis.get("junk_score") or (worth_stars * 18))))
+    ai_price_text = (analysis.get("price_text") or "").strip()[:24]
+    ai_price_cny = analysis.get("price_cny")
+    if isinstance(ai_price_cny, (int, float)) and 0.1 <= float(ai_price_cny) <= 99999:
+        ai_price_cny = round(float(ai_price_cny), 2)
+    else:
+        ai_price_cny = None
+    ai_category = analysis.get("category") or ""
+
+    with get_conn() as conn:
+        row = conn.execute("SELECT category, price_text, price_cny FROM items WHERE id = ?", (item_id,)).fetchone()
+        if not row:
+            return
+        valid_cats = {"deals", "secondhand", "minipc_nas", "diy_parts", "tinker", "overseas"}
+        final_cat = ai_category if ai_category in valid_cats else row["category"]
+        final_pt = ai_price_text or row["price_text"]
+        final_pc = ai_price_cny if ai_price_cny is not None else row["price_cny"]
+        conn.execute(
+            """
+            UPDATE items
+            SET llm_status = 'done',
+                llm_analyzed_ts = ?,
+                llm_model = ?,
+                llm_error = '',
+                deal_type = ?,
+                hardware_json = ?,
+                ai_summary = ?,
+                ai_verdict = ?,
+                price_note = ?,
+                worth_stars = ?,
+                junk_score = ?,
+                category = ?,
+                price_text = ?,
+                price_cny = ?,
+                tags_json = CASE WHEN ? != '[]' THEN ? ELSE tags_json END
+            WHERE id = ?
+            """,
+            (
+                now,
+                model_name[:80],
+                deal_type,
+                json.dumps(hardware[:5], ensure_ascii=False),
+                ai_summary,
+                ai_verdict,
+                price_note,
+                worth_stars,
+                junk_score,
+                final_cat,
+                final_pt,
+                final_pc,
+                json.dumps(tags[:4], ensure_ascii=False),
+                json.dumps(tags[:4], ensure_ascii=False),
+                item_id,
+            ),
+        )
+
+
+def mark_item_llm_error(item_id: int, error_msg: str) -> None:
+    with get_conn() as conn:
+        conn.execute(
+            "UPDATE items SET llm_status = 'error', llm_error = ? WHERE id = ?",
+            ((error_msg or "")[:240], item_id),
+        )
+
+
+def get_stats() -> dict[str, Any]:
+    with get_conn() as conn:
+        total = conn.execute("SELECT COUNT(*) FROM items").fetchone()[0]
+        under_100 = conn.execute("SELECT COUNT(*) FROM items WHERE price_cny IS NOT NULL AND price_cny <= 100").fetchone()[0]
+        with_content = conn.execute("SELECT COUNT(*) FROM items WHERE LENGTH(COALESCE(content, '')) > 20").fetchone()[0]
+        ai_done = conn.execute("SELECT COUNT(*) FROM items WHERE llm_status = 'done'").fetchone()[0]
+        ai_pending = conn.execute("SELECT COUNT(*) FROM items WHERE llm_status = 'pending'").fetchone()[0]
+        ai_error = conn.execute("SELECT COUNT(*) FROM items WHERE llm_status = 'error'").fetchone()[0]
+        cat_rows = conn.execute("SELECT category, COUNT(*) AS cnt FROM items GROUP BY category").fetchall()
+        src_rows = conn.execute("SELECT source_id, COUNT(*) AS cnt FROM items GROUP BY source_id").fetchall()
+        dt_rows = conn.execute(
+            "SELECT deal_type, COUNT(*) AS cnt FROM items WHERE deal_type != '' GROUP BY deal_type"
+        ).fetchall()
+        run_rows = conn.execute("SELECT * FROM source_runs ORDER BY last_run_ts DESC").fetchall()
+        last_update = conn.execute("SELECT MAX(last_run_ts) FROM source_runs").fetchone()[0] or 0
+
+    cat_counts = {r["category"]: r["cnt"] for r in cat_rows}
+    cat_counts["all"] = total
+    src_counts = {r["source_id"]: r["cnt"] for r in src_rows}
+    deal_type_counts = {r["deal_type"]: r["cnt"] for r in dt_rows}
+    runs = {r["source_id"]: dict(r) for r in run_rows}
+
+    return {
+        "total": total,
+        "under_100": under_100,
+        "with_content": with_content,
+        "ai_done": ai_done,
+        "ai_pending": ai_pending,
+        "ai_error": ai_error,
+        "category_counts": cat_counts,
+        "source_counts": src_counts,
+        "deal_type_counts": deal_type_counts,
+        "source_runs": runs,
+        "last_update_ts": last_update,
+    }
+
+
+DEFAULT_LLM_CONFIG: dict[str, Any] = {
+    "enabled": False,
+    "api_base_url": "https://api.openai.com/v1",
+    "api_key": "",
+    "model": "gpt-4o-mini",
+    "batch_size": 12,
+    "concurrency": 3,
+}
+
+
+def get_llm_config() -> dict[str, Any]:
+    with get_conn() as conn:
+        row = conn.execute("SELECT value_json, updated_ts FROM app_settings WHERE key = 'llm_config'").fetchone()
+    cfg = dict(DEFAULT_LLM_CONFIG)
+    updated_ts = 0
+    if row:
+        try:
+            saved = json.loads(row["value_json"] or "{}")
+            if isinstance(saved, dict):
+                cfg.update(saved)
+            updated_ts = row["updated_ts"] or 0
+        except Exception:
+            pass
+    cfg["updated_ts"] = updated_ts
+    return cfg
+
+
+def save_llm_config(
+    *,
+    enabled: Optional[bool] = None,
+    api_base_url: Optional[str] = None,
+    api_key: Optional[str] = None,
+    clear_api_key: bool = False,
+    model: Optional[str] = None,
+    batch_size: Optional[int] = None,
+    concurrency: Optional[int] = None,
+) -> dict[str, Any]:
+    cfg = get_llm_config()
+    cfg.pop("updated_ts", None)
+    if enabled is not None:
+        cfg["enabled"] = bool(enabled)
+    if api_base_url is not None and api_base_url.strip():
+        cfg["api_base_url"] = api_base_url.strip().rstrip("/")
+    if clear_api_key:
+        cfg["api_key"] = ""
+    elif api_key is not None and api_key.strip():
+        cfg["api_key"] = api_key.strip()
+    if model is not None and model.strip():
+        cfg["model"] = model.strip()
+    if batch_size is not None:
+        cfg["batch_size"] = max(1, min(50, int(batch_size)))
+    if concurrency is not None:
+        cfg["concurrency"] = max(1, min(6, int(concurrency)))
+
+    now = int(time.time())
+    with get_conn() as conn:
+        conn.execute(
+            """
+            INSERT INTO app_settings (key, value_json, updated_ts)
+            VALUES ('llm_config', ?, ?)
+            ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_ts = excluded.updated_ts
+            """,
+            (json.dumps(cfg, ensure_ascii=False), now),
+        )
+    return get_llm_config()
+
+
+def get_credential(source_id: str) -> dict[str, Any]:
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT source_id, cookie, user_agent, extra_json, updated_ts FROM source_credentials WHERE source_id = ?",
+            (source_id,),
+        ).fetchone()
+    if not row:
+        return {"source_id": source_id, "cookie": "", "user_agent": "", "extra": {}, "updated_ts": 0}
+    try:
+        extra = json.loads(row["extra_json"] or "{}")
+    except Exception:
+        extra = {}
+    return {
+        "source_id": row["source_id"],
+        "cookie": row["cookie"] or "",
+        "user_agent": row["user_agent"] or "",
+        "extra": extra if isinstance(extra, dict) else {},
+        "updated_ts": row["updated_ts"] or 0,
+    }
+
+
+def list_credentials() -> dict[str, dict[str, Any]]:
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT source_id, cookie, user_agent, extra_json, updated_ts FROM source_credentials"
+        ).fetchall()
+    out: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        try:
+            extra = json.loads(row["extra_json"] or "{}")
+        except Exception:
+            extra = {}
+        out[row["source_id"]] = {
+            "source_id": row["source_id"],
+            "cookie": row["cookie"] or "",
+            "user_agent": row["user_agent"] or "",
+            "extra": extra if isinstance(extra, dict) else {},
+            "updated_ts": row["updated_ts"] or 0,
+        }
+    return out
+
+
+def save_credential(
+    source_id: str,
+    cookie: Optional[str] = None,
+    user_agent: Optional[str] = None,
+    extra: Optional[dict[str, Any]] = None,
+    clear_cookie: bool = False,
+) -> dict[str, Any]:
+    existing = get_credential(source_id)
+    if clear_cookie:
+        final_cookie = ""
+    elif cookie is not None:
+        # Clean stray leading "Cookie:" prefix or newlines if user copied full header
+        cleaned = cookie.strip()
+        if cleaned.lower().startswith("cookie:"):
+            cleaned = cleaned[7:].strip()
+        cleaned = cleaned.replace("\r", "").replace("\n", "")
+        final_cookie = cleaned
+    else:
+        final_cookie = existing["cookie"]
+
+    final_ua = user_agent.strip() if user_agent is not None else existing["user_agent"]
+    final_extra = extra if extra is not None else existing["extra"]
+    now = int(time.time())
+
+    with get_conn() as conn:
+        conn.execute(
+            """
+            INSERT INTO source_credentials (source_id, cookie, user_agent, extra_json, updated_ts)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(source_id) DO UPDATE SET
+                cookie=excluded.cookie,
+                user_agent=excluded.user_agent,
+                extra_json=excluded.extra_json,
+                updated_ts=excluded.updated_ts
+            """,
+            (source_id, final_cookie, final_ua, json.dumps(final_extra, ensure_ascii=False), now),
+        )
+    return get_credential(source_id)

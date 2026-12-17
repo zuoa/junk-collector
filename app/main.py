@@ -1,0 +1,561 @@
+import asyncio
+import hashlib
+import json
+import time
+from contextlib import asynccontextmanager
+from typing import Any, Optional
+
+from fastapi import Body, Depends, FastAPI, HTTPException, Query, Request, Response
+from fastapi.middleware.gzip import GZipMiddleware
+from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+from fastapi.templating import Jinja2Templates
+
+from app.auth import (
+    check_login_rate_limit,
+    clear_login_failures,
+    clear_session_cookie,
+    ensure_admin_config,
+    is_admin_request,
+    is_env_password_active,
+    record_login_failure,
+    require_admin,
+    set_session_cookie,
+    update_password,
+    verify_password,
+)
+from app.config import (
+    CATEGORIES,
+    CATEGORY_MAP,
+    CREDENTIAL_SOURCE_MAP,
+    CREDENTIAL_SOURCES,
+    MANUAL_PORTALS,
+    REFRESH_INTERVAL_MINUTES,
+    SOURCES,
+    STATIC_DIR,
+    TEMPLATES_DIR,
+)
+from app.crawlers import crawl_all_sources, enrich_missing_contents
+from app.db import (
+    get_credential,
+    get_item_by_id,
+    get_llm_config,
+    get_stats,
+    init_db,
+    list_credentials,
+    query_items,
+    save_credential,
+    save_llm_config,
+)
+from app.llm import DEAL_TYPES, analyze_batch, is_llm_running, test_llm_connection
+
+# Simple in-memory response cache invalidated whenever data updates
+_cache_version = int(time.time())
+_api_cache: dict[str, tuple[float, Any]] = {}
+_CACHE_TTL = 45.0
+_crawl_lock = asyncio.Lock()
+_bg_task: Optional[asyncio.Task] = None
+
+
+def _invalidate_cache() -> None:
+    global _cache_version
+    _cache_version = int(time.time())
+    _api_cache.clear()
+
+
+def _format_rel_time(ts: int) -> str:
+    if not ts:
+        return "未知"
+    diff = max(0, int(time.time()) - int(ts))
+    if diff < 60:
+        return "刚刚"
+    if diff < 3600:
+        return f"{diff // 60}分钟前"
+    if diff < 86400:
+        return f"{diff // 3600}小时前"
+    if diff < 86400 * 30:
+        return f"{diff // 86400}天前"
+    return "更早"
+
+
+async def _background_refresh_loop() -> None:
+    """Periodically refresh all sources in the background."""
+    stats = get_stats()
+    if stats["total"] == 0:
+        try:
+            async with _crawl_lock:
+                await crawl_all_sources()
+                _invalidate_cache()
+        except Exception:
+            pass
+
+    while True:
+        await asyncio.sleep(REFRESH_INTERVAL_MINUTES * 60)
+        try:
+            async with _crawl_lock:
+                await crawl_all_sources()
+                _invalidate_cache()
+            await analyze_batch(force_run=False)
+            _invalidate_cache()
+        except asyncio.CancelledError:
+            break
+        except Exception:
+            pass
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    global _bg_task
+    init_db()
+    ensure_admin_config()
+    _bg_task = asyncio.create_task(_background_refresh_loop())
+    try:
+        yield
+    finally:
+        if _bg_task:
+            _bg_task.cancel()
+            try:
+                await _bg_task
+            except asyncio.CancelledError:
+                pass
+
+
+app = FastAPI(
+    title="拾荒台 // BINLOG",
+    description="极简高速的垃圾佬电子设备与捡垃圾信息聚合站",
+    lifespan=lifespan,
+)
+
+# GZip compression for HTML / JSON / CSS / JS
+app.add_middleware(GZipMiddleware, minimum_size=500)
+
+
+class CachedStaticFiles(StaticFiles):
+    async def get_response(self, path: str, scope) -> Response:
+        resp = await super().get_response(path, scope)
+        if resp.status_code == 200:
+            resp.headers["Cache-Control"] = "public, max-age=86400"
+        return resp
+
+
+app.mount("/static", CachedStaticFiles(directory=str(STATIC_DIR)), name="static")
+templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
+templates.env.filters["reltime"] = _format_rel_time
+
+ASSET_VERSION = "20261217g"
+
+
+def _compute_etag(payload: Any) -> str:
+    raw = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return '"' + hashlib.md5(raw).hexdigest()[:16] + '"'
+
+
+# =============================================================================
+# Public Read-Only Routes
+# =============================================================================
+
+
+@app.get("/", response_class=HTMLResponse)
+async def index(
+    request: Request,
+    category: str = Query("all"),
+    source: str = Query(""),
+    deal_type: str = Query(""),
+    q: str = Query(""),
+    max_price: Optional[float] = Query(None),
+    sort: str = Query("latest"),
+):
+    if category not in CATEGORY_MAP:
+        category = "all"
+    data = query_items(
+        category=category,
+        source_id=source,
+        deal_type=deal_type,
+        q=q,
+        max_price=max_price,
+        sort=sort,
+        limit=45,
+        offset=0,
+    )
+    stats = get_stats()
+
+    return templates.TemplateResponse(
+        request=request,
+        name="index.html",
+        context={
+            "asset_v": ASSET_VERSION,
+            "categories": CATEGORIES,
+            "deal_types": DEAL_TYPES,
+            "manual_portals": MANUAL_PORTALS,
+            "initial_items": data["items"],
+            "initial_total": data["total"],
+            "stats": stats,
+            "active_category": category,
+            "active_deal_type": deal_type,
+            "active_q": q,
+            "active_max_price": max_price,
+            "active_sort": sort,
+            "refresh_minutes": REFRESH_INTERVAL_MINUTES,
+        },
+    )
+
+
+@app.get("/api/items")
+async def api_items(
+    request: Request,
+    category: str = Query("all"),
+    source: str = Query(""),
+    deal_type: str = Query(""),
+    q: str = Query(""),
+    max_price: Optional[float] = Query(None),
+    has_price: bool = Query(False),
+    ai_only: bool = Query(False),
+    sort: str = Query("latest"),
+    limit: int = Query(45, ge=1, le=120),
+    offset: int = Query(0, ge=0),
+):
+    cache_key = f"items:{_cache_version}:{category}:{source}:{deal_type}:{q}:{max_price}:{has_price}:{ai_only}:{sort}:{limit}:{offset}"
+    now = time.time()
+    cached = _api_cache.get(cache_key)
+    if cached and now - cached[0] < _CACHE_TTL:
+        payload = cached[1]
+    else:
+        payload = query_items(
+            category=category,
+            source_id=source,
+            deal_type=deal_type,
+            q=q,
+            max_price=max_price,
+            has_price_only=has_price,
+            ai_only=ai_only,
+            sort=sort,
+            limit=limit,
+            offset=offset,
+        )
+        for it in payload["items"]:
+            it["rel_time"] = _format_rel_time(it["published_ts"])
+        _api_cache[cache_key] = (now, payload)
+
+    etag = _compute_etag({"v": _cache_version, "total": payload["total"], "ids": [i["id"] for i in payload["items"]]})
+    if request.headers.get("if-none-match") == etag:
+        return Response(status_code=304, headers={"ETag": etag})
+
+    return JSONResponse(
+        content=payload,
+        headers={
+            "ETag": etag,
+            "Cache-Control": "public, max-age=15",
+        },
+    )
+
+
+@app.get("/api/items/{item_id}")
+async def api_item_detail(item_id: int):
+    """Public read-only full content + AI report for a single item (loaded on demand to keep list ultra-fast)."""
+    item = get_item_by_id(item_id)
+    if not item:
+        raise HTTPException(status_code=404, detail="条目不存在")
+    item["rel_time"] = _format_rel_time(item["published_ts"])
+    if item.get("llm_analyzed_ts"):
+        item["llm_analyzed_rel"] = _format_rel_time(item["llm_analyzed_ts"])
+    return JSONResponse(
+        content=item,
+        headers={"Cache-Control": "public, max-age=30"},
+    )
+
+
+@app.get("/api/stats")
+async def api_stats():
+    """Public aggregate counters only (source list & statuses are strictly admin-only)."""
+    stats = get_stats()
+    return {
+        "total": stats["total"],
+        "under_100": stats["under_100"],
+        "category_counts": stats["category_counts"],
+        "last_update_ts": stats["last_update_ts"],
+        "last_update_rel": _format_rel_time(stats["last_update_ts"]),
+    }
+
+
+@app.get("/healthz")
+async def healthz():
+    return {"status": "ok", "ts": int(time.time())}
+
+
+# =============================================================================
+# Admin Authentication & Protected Backend (/admin & /api/admin/*)
+# =============================================================================
+
+
+@app.get("/admin", response_class=HTMLResponse)
+async def admin_page(request: Request):
+    headers = {"Cache-Control": "no-store"}
+    if not is_admin_request(request):
+        return templates.TemplateResponse(
+            request=request,
+            name="admin_login.html",
+            context={"asset_v": ASSET_VERSION},
+            headers=headers,
+        )
+    stats = get_stats()
+    online_sources = sum(1 for r in stats["source_runs"].values() if r.get("status") == "ok")
+    return templates.TemplateResponse(
+        request=request,
+        name="admin.html",
+        context={
+            "asset_v": ASSET_VERSION,
+            "stats": stats,
+            "online_sources": online_sources,
+            "total_sources": len(SOURCES),
+            "env_password_active": is_env_password_active(),
+            "refresh_minutes": REFRESH_INTERVAL_MINUTES,
+        },
+        headers=headers,
+    )
+
+
+@app.post("/admin/login")
+async def admin_login(request: Request, payload: dict[str, Any] = Body(...)):
+    client_ip = (request.client.host if request.client else "unknown") or "unknown"
+    check_login_rate_limit(client_ip)
+
+    password = str(payload.get("password") or "")
+    if not verify_password(password):
+        record_login_failure(client_ip)
+        raise HTTPException(status_code=401, detail="管理员密码错误")
+
+    clear_login_failures(client_ip)
+    resp = JSONResponse(content={"ok": True})
+    set_session_cookie(resp, request)
+    return resp
+
+
+@app.post("/admin/logout")
+async def admin_logout():
+    resp = JSONResponse(content={"ok": True})
+    clear_session_cookie(resp)
+    return resp
+
+
+@app.get("/api/admin/overview", dependencies=[Depends(require_admin)])
+async def api_admin_overview():
+    creds = list_credentials()
+    stats = get_stats()
+
+    cred_items = []
+    for meta in CREDENTIAL_SOURCES:
+        sid = meta["source_id"]
+        c = creds.get(sid, {"cookie": "", "user_agent": "", "extra": {}, "updated_ts": 0})
+        run = stats["source_runs"].get(sid, {})
+        cookie_str = c.get("cookie") or ""
+        masked = ""
+        if cookie_str:
+            masked = f"{cookie_str[:18]}...{cookie_str[-8:]}" if len(cookie_str) > 30 else "***已保存***"
+        extra_key = meta["extra_key"]
+        extra_val = (c.get("extra") or {}).get(extra_key, meta["extra_default"])
+        cred_items.append(
+            {
+                **meta,
+                "has_cookie": bool(cookie_str),
+                "cookie_len": len(cookie_str),
+                "cookie_masked": masked,
+                "user_agent": c.get("user_agent") or "",
+                "extra_value": extra_val,
+                "updated_rel": _format_rel_time(c.get("updated_ts", 0)) if c.get("updated_ts") else "未配置",
+                "run_status": run.get("status", "pending"),
+                "http_code": run.get("http_code", 0),
+                "latency_ms": run.get("latency_ms", 0),
+                "fetched_count": run.get("fetched_count", 0),
+                "count": stats["source_counts"].get(sid, 0),
+                "error_msg": run.get("error_msg", ""),
+                "last_run_rel": _format_rel_time(run.get("last_run_ts", 0)),
+            }
+        )
+
+    all_sources = []
+    for s in SOURCES:
+        run = stats["source_runs"].get(s["id"], {})
+        all_sources.append(
+            {
+                **s,
+                "count": stats["source_counts"].get(s["id"], 0),
+                "status": run.get("status", "pending"),
+                "http_code": run.get("http_code", 0),
+                "latency_ms": run.get("latency_ms", 0),
+                "fetched_count": run.get("fetched_count", 0),
+                "saved_count": run.get("saved_count", 0),
+                "error_msg": run.get("error_msg", ""),
+                "last_run_rel": _format_rel_time(run.get("last_run_ts", 0)),
+            }
+        )
+
+    llm_raw = get_llm_config()
+    raw_key = llm_raw.get("api_key") or ""
+    key_masked = f"{raw_key[:6]}...{raw_key[-4:]}" if len(raw_key) > 12 else ("***已保存***" if raw_key else "")
+    llm_view = {
+        "enabled": bool(llm_raw.get("enabled")),
+        "api_base_url": llm_raw.get("api_base_url") or "https://api.openai.com/v1",
+        "has_api_key": bool(raw_key),
+        "api_key_masked": key_masked,
+        "model": llm_raw.get("model") or "gpt-4o-mini",
+        "batch_size": int(llm_raw.get("batch_size") or 12),
+        "concurrency": int(llm_raw.get("concurrency") or 3),
+        "updated_rel": _format_rel_time(llm_raw.get("updated_ts", 0)) if llm_raw.get("updated_ts") else "未配置",
+        "running": is_llm_running(),
+    }
+
+    return JSONResponse(
+        content={
+            "total": stats["total"],
+            "under_100": stats["under_100"],
+            "with_content": stats["with_content"],
+            "ai_done": stats["ai_done"],
+            "ai_pending": stats["ai_pending"],
+            "ai_error": stats["ai_error"],
+            "last_update_rel": _format_rel_time(stats["last_update_ts"]),
+            "crawling": _crawl_lock.locked(),
+            "env_password_active": is_env_password_active(),
+            "llm": llm_view,
+            "credentials": cred_items,
+            "sources": all_sources,
+        },
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@app.put("/api/admin/llm", dependencies=[Depends(require_admin)])
+async def api_admin_save_llm(payload: dict[str, Any] = Body(...)):
+    saved = save_llm_config(
+        enabled=payload.get("enabled"),
+        api_base_url=payload.get("api_base_url"),
+        api_key=payload.get("api_key"),
+        clear_api_key=bool(payload.get("clear_api_key", False)),
+        model=payload.get("model"),
+        batch_size=payload.get("batch_size"),
+        concurrency=payload.get("concurrency"),
+    )
+    return {
+        "ok": True,
+        "enabled": saved["enabled"],
+        "api_base_url": saved["api_base_url"],
+        "model": saved["model"],
+        "has_api_key": bool(saved.get("api_key")),
+    }
+
+
+@app.post("/api/admin/llm/test", dependencies=[Depends(require_admin)])
+async def api_admin_test_llm(payload: Optional[dict[str, Any]] = Body(default=None)):
+    if payload:
+        await api_admin_save_llm(payload)
+    res = await test_llm_connection()
+    return res
+
+
+@app.post("/api/admin/llm/analyze", dependencies=[Depends(require_admin)])
+async def api_admin_analyze_llm(payload: Optional[dict[str, Any]] = Body(default=None)):
+    body = payload or {}
+    limit = body.get("limit")
+    include_errors = bool(body.get("include_errors", False))
+    res = await analyze_batch(
+        limit=int(limit) if limit else None,
+        include_errors=include_errors,
+        force_run=True,
+    )
+    _invalidate_cache()
+    return res
+
+
+@app.post("/api/admin/enrich", dependencies=[Depends(require_admin)])
+async def api_admin_enrich(limit: int = Query(25, ge=1, le=80)):
+    res = await enrich_missing_contents(limit=limit)
+    _invalidate_cache()
+    return {"ok": True, **res}
+
+
+@app.put("/api/admin/credentials/{source_id}", dependencies=[Depends(require_admin)])
+async def api_admin_save_credential(source_id: str, payload: dict[str, Any] = Body(...)):
+    if source_id not in CREDENTIAL_SOURCE_MAP:
+        raise HTTPException(status_code=404, detail="不支持配置凭证的信源")
+    meta = CREDENTIAL_SOURCE_MAP[source_id]
+    cookie_in = payload.get("cookie")
+    clear_cookie = bool(payload.get("clear_cookie", False))
+    user_agent = payload.get("user_agent")
+    extra_val = payload.get("extra_value")
+
+    extra = None
+    if extra_val is not None:
+        existing = get_credential(source_id).get("extra") or {}
+        extra = {**existing, meta["extra_key"]: str(extra_val).strip() or meta["extra_default"]}
+
+    cookie_to_save = cookie_in if (isinstance(cookie_in, str) and cookie_in.strip()) else None
+    saved = save_credential(
+        source_id=source_id,
+        cookie=cookie_to_save,
+        user_agent=user_agent if isinstance(user_agent, str) else None,
+        extra=extra,
+        clear_cookie=clear_cookie,
+    )
+    return {
+        "ok": True,
+        "source_id": source_id,
+        "has_cookie": bool(saved["cookie"]),
+        "cookie_len": len(saved["cookie"]),
+    }
+
+
+@app.post("/api/admin/credentials/{source_id}/test", dependencies=[Depends(require_admin)])
+async def api_admin_test_credential(source_id: str, payload: Optional[dict[str, Any]] = Body(default=None)):
+    if source_id not in CREDENTIAL_SOURCE_MAP:
+        raise HTTPException(status_code=404, detail="不支持测试的信源")
+    if payload:
+        await api_admin_save_credential(source_id, payload)
+    async with _crawl_lock:
+        results = await crawl_all_sources([source_id])
+        _invalidate_cache()
+    res = results[0] if results else {"status": "error", "error": "未知错误"}
+    return {"ok": res.get("status") == "ok", "result": res}
+
+
+@app.post("/api/admin/crawl", dependencies=[Depends(require_admin)])
+async def api_admin_crawl(source: Optional[str] = Query(None)):
+    if _crawl_lock.locked():
+        return JSONResponse(
+            status_code=409,
+            content={"ok": False, "message": "已有采集任务正在运行，请稍候片刻"},
+        )
+    async with _crawl_lock:
+        targets = [source] if source else None
+        results = await crawl_all_sources(targets)
+        _invalidate_cache()
+    llm_res = await analyze_batch(force_run=False)
+    if llm_res.get("analyzed"):
+        _invalidate_cache()
+    saved_total = sum(r.get("saved", 0) for r in results)
+    fetched_total = sum(r.get("fetched", 0) for r in results)
+    ok_count = sum(1 for r in results if r.get("status") == "ok")
+    return {
+        "ok": True,
+        "ok_sources": ok_count,
+        "total_sources": len(results),
+        "fetched": fetched_total,
+        "saved": saved_total,
+        "llm_analyzed": llm_res.get("analyzed", 0),
+        "results": results,
+    }
+
+
+@app.post("/api/admin/password", dependencies=[Depends(require_admin)])
+async def api_admin_change_password(request: Request, payload: dict[str, Any] = Body(...)):
+    if is_env_password_active():
+        raise HTTPException(status_code=400, detail="当前由环境变量 BINLOG_ADMIN_PASSWORD 控制密码，请修改环境变量后重启服务")
+    current_pw = str(payload.get("current_password") or "")
+    new_pw = str(payload.get("new_password") or "")
+    if not verify_password(current_pw):
+        raise HTTPException(status_code=400, detail="当前密码不正确")
+    try:
+        update_password(new_pw)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    resp = JSONResponse(content={"ok": True, "message": "管理员密码已更新，其余会话已失效"})
+    set_session_cookie(resp, request)
+    return resp

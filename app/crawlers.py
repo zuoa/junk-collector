@@ -1,0 +1,936 @@
+import asyncio
+import calendar
+import html
+import re
+import time
+from datetime import datetime, timedelta, timezone
+from typing import Any
+from urllib.parse import quote, urljoin
+
+import feedparser
+import httpx
+from bs4 import BeautifulSoup
+
+from app.classifier import (
+    classify_category,
+    compute_junk_score,
+    extract_price,
+    extract_tags,
+    is_relevant_electronics,
+)
+from app.config import HTTP_HEADERS, SOURCE_MAP
+from app.db import (
+    get_credential,
+    get_items_needing_content,
+    record_source_run,
+    update_item_content,
+    upsert_items,
+)
+
+CN_TZ = timezone(timedelta(hours=8))
+_TAG_STRIP = re.compile(r"<[^>]+>")
+_WS_COLLAPSE = re.compile(r"\s+")
+_BLOCK_BREAKS = re.compile(r"(?i)</?(?:p|br|div|li|h[1-6]|tr|blockquote)[^>]*>")
+_MULTI_NL = re.compile(r"\n{3,}")
+
+
+def _clean_text(raw: str, max_len: int = 280) -> str:
+    if not raw:
+        return ""
+    s = html.unescape(_TAG_STRIP.sub(" ", raw))
+    s = _WS_COLLAPSE.sub(" ", s).strip()
+    return s[:max_len]
+
+
+def _clean_body(raw: str, max_len: int = 4000) -> str:
+    """Clean HTML into readable multi-paragraph plain text for reader & LLM analysis."""
+    if not raw:
+        return ""
+    text = re.sub(r"(?is)<(script|style|noscript)[^>]*>.*?</\1>", " ", raw)
+    text = _BLOCK_BREAKS.sub("\n", text)
+    text = html.unescape(_TAG_STRIP.sub(" ", text))
+    lines = [_WS_COLLAPSE.sub(" ", ln).strip() for ln in text.splitlines()]
+    lines = [ln for ln in lines if ln]
+    joined = "\n\n".join(lines)
+    joined = _MULTI_NL.sub("\n\n", joined).strip()
+    return joined[:max_len]
+
+
+def _parse_feed_ts(entry: Any) -> int:
+    for key in ("published_parsed", "updated_parsed"):
+        tp = entry.get(key)
+        if tp:
+            try:
+                return int(calendar.timegm(tp))
+            except Exception:
+                pass
+    # Fallback for feeds that omit timezone offset (e.g. SMZDM Haitao "Tue, 08 Dec 2026 22:56:46")
+    for key in ("published", "updated"):
+        raw = (entry.get(key) or "").strip()
+        if not raw:
+            continue
+        for fmt in (
+            "%a, %d %b %Y %H:%M:%S",
+            "%Y-%m-%d %H:%M:%S",
+            "%Y-%m-%dT%H:%M:%S",
+        ):
+            try:
+                dt = datetime.strptime(raw[:25].strip(), fmt).replace(tzinfo=CN_TZ)
+                return int(dt.timestamp())
+            except ValueError:
+                continue
+    return int(time.time())
+
+
+def _parse_smzdm_time(date_str: str, timesort: str = "") -> int:
+    # Prefer SMZDM's numeric timesort when it looks like a valid Unix timestamp
+    if timesort and timesort.isdigit():
+        ts = int(timesort)
+        now = int(time.time())
+        if now - 86400 * 90 <= ts <= now + 86400:
+            return ts
+
+    now_dt = datetime.now(CN_TZ)
+    s = (date_str or "").strip()
+    try:
+        if re.match(r"^\d{1,2}:\d{2}$", s):
+            h, m = map(int, s.split(":"))
+            dt = now_dt.replace(hour=h, minute=m, second=0, microsecond=0)
+            if dt > now_dt + timedelta(minutes=10):
+                dt -= timedelta(days=1)
+            return int(dt.timestamp())
+        m = re.match(r"^(\d{1,2})-(\d{1,2})\s+(\d{1,2}):(\d{2})$", s)
+        if m:
+            mo, d, h, mi = map(int, m.groups())
+            dt = now_dt.replace(month=mo, day=d, hour=h, minute=mi, second=0, microsecond=0)
+            return int(dt.timestamp())
+    except Exception:
+        pass
+    return int(time.time())
+
+
+def _build_item(
+    *,
+    source_id: str,
+    title: str,
+    url: str,
+    summary: str = "",
+    content: str = "",
+    content_fetched: bool = False,
+    price_hint: str = "",
+    mall: str = "",
+    image_url: str = "",
+    author: str = "",
+    replies: int = 0,
+    published_ts: int = 0,
+) -> dict[str, Any] | None:
+    title_clean = _clean_text(title, 180)
+    body_clean = _clean_body(content, 4000) if content else ""
+    summary_clean = _clean_text(summary or body_clean, 320)
+    if not title_clean or not url:
+        return None
+    if not is_relevant_electronics(source_id, title_clean, summary_clean):
+        return None
+
+    price_text, price_cny = extract_price(title_clean, price_hint=price_hint, summary=body_clean or summary_clean)
+    category = classify_category(source_id, title_clean, summary_clean, price_cny)
+    tags = extract_tags(title_clean, summary_clean, mall=mall, price_cny=price_cny)
+    junk_score = compute_junk_score(source_id, title_clean, price_cny, tags, replies=replies)
+
+    return {
+        "title": title_clean,
+        "url": url.strip(),
+        "source_id": source_id,
+        "source_name": SOURCE_MAP[source_id]["short"],
+        "category": category,
+        "price_text": price_text,
+        "price_cny": price_cny,
+        "mall": mall.strip(),
+        "summary": summary_clean,
+        "content": body_clean,
+        "content_fetched": content_fetched or (len(body_clean) >= 120),
+        "tags": tags,
+        "image_url": image_url.strip(),
+        "author": author.strip(),
+        "replies": replies,
+        "junk_score": junk_score,
+        "published_ts": published_ts or int(time.time()),
+    }
+
+
+async def fetch_smzdm_digital(client: httpx.AsyncClient) -> tuple[int, list[dict[str, Any]]]:
+    """Crawl 什么值得买 电脑数码好价 (pages 1-2)."""
+    items: list[dict[str, Any]] = []
+    last_code = 200
+    for page in (1, 2):
+        url = f"https://faxian.smzdm.com/h1s0t0f163c0p{page}/"
+        r = await client.get(url, timeout=15.0)
+        last_code = r.status_code
+        if r.status_code != 200:
+            break
+        soup = BeautifulSoup(r.text, "html.parser")
+        cards = soup.select("ul#feed-main-list > li")
+        for card in cards:
+            title_a = card.select_one(".feed-ver-title a, .z-feed-title a, h5 a")
+            if not title_a:
+                continue
+            href = title_a.get("href") or ""
+            if href.startswith("//"):
+                href = "https:" + href
+            title = title_a.get_text(" ", strip=True)
+            price_el = card.select_one(".z-highlight, .feed-ver-price")
+            price_hint = price_el.get_text(" ", strip=True) if price_el else ""
+            mall_el = card.select_one(".tag-bottom-right, .z-feed-foot-l a")
+            mall = mall_el.get_text(strip=True) if mall_el else ""
+            desc_el = card.select_one(".feed-ver-descripe, .feed-block-descripe")
+            summary = desc_el.get_text(" ", strip=True) if desc_el else ""
+            date_el = card.select_one(".feed-ver-date, .feed-block-extras")
+            date_str = date_el.get_text(" ", strip=True) if date_el else ""
+            author_el = card.select_one(".z-avatar-name")
+            author = author_el.get_text(strip=True) if author_el else ""
+            img_el = card.select_one(".feed-ver-pic img")
+            img_url = (img_el.get("src") or img_el.get("data-original") or "") if img_el else ""
+            if img_url.startswith("//"):
+                img_url = "https:" + img_url
+
+            pub_ts = _parse_smzdm_time(date_str, card.get("timesort", ""))
+            item = _build_item(
+                source_id="smzdm_digital",
+                title=title,
+                url=href,
+                summary=summary,
+                price_hint=price_hint,
+                mall=mall,
+                image_url=img_url,
+                author=author,
+                published_ts=pub_ts,
+            )
+            if item:
+                items.append(item)
+        await asyncio.sleep(0.35)
+    return last_code, items
+
+
+async def fetch_rss_source(
+    client: httpx.AsyncClient,
+    source_id: str,
+    feed_url: str,
+    max_entries: int = 35,
+) -> tuple[int, list[dict[str, Any]]]:
+    """Generic RSS/Atom parser with electronics relevance & price intelligence."""
+    r = await client.get(feed_url, timeout=15.0)
+    if r.status_code != 200:
+        return r.status_code, []
+    feed = feedparser.parse(r.text)
+    items: list[dict[str, Any]] = []
+    for entry in feed.entries[:max_entries]:
+        title = entry.get("title") or ""
+        link = entry.get("link") or ""
+        raw_content = ""
+        if entry.get("content") and isinstance(entry["content"], list):
+            raw_content = entry["content"][0].get("value") or ""
+        summary = entry.get("summary") or entry.get("description") or ""
+        full_body = raw_content if len(raw_content) > len(summary) else summary
+        author = entry.get("author") or ""
+        pub_ts = _parse_feed_ts(entry)
+
+        # Extract thumbnail if present in media_content or enclosure
+        img_url = ""
+        if entry.get("media_thumbnail"):
+            img_url = entry["media_thumbnail"][0].get("url", "")
+        elif entry.get("enclosures"):
+            for enc in entry["enclosures"]:
+                if "image" in (enc.get("type") or ""):
+                    img_url = enc.get("href", "")
+                    break
+
+        item = _build_item(
+            source_id=source_id,
+            title=title,
+            url=link,
+            summary=summary,
+            content=full_body,
+            content_fetched=bool(len(_clean_body(full_body)) >= 40),
+            author=author,
+            image_url=img_url,
+            published_ts=pub_ts,
+        )
+        if item:
+            items.append(item)
+    return r.status_code, items
+
+
+async def fetch_v2ex_nodes(
+    client: httpx.AsyncClient,
+    source_id: str,
+    nodes: list[str],
+) -> tuple[int, list[dict[str, Any]]]:
+    """Fetch topics from V2EX public JSON API."""
+    items: list[dict[str, Any]] = []
+    last_code = 200
+    for node in nodes:
+        url = f"https://www.v2ex.com/api/topics/show.json?node_name={node}"
+        r = await client.get(url, timeout=15.0)
+        last_code = r.status_code
+        if r.status_code != 200:
+            continue
+        data = r.json()
+        if not isinstance(data, list):
+            continue
+        for topic in data:
+            node_title = (topic.get("node") or {}).get("title") or node
+            member = (topic.get("member") or {}).get("username") or ""
+            raw_body = topic.get("content") or ""
+            item = _build_item(
+                source_id=source_id,
+                title=topic.get("title") or "",
+                url=topic.get("url") or f"https://www.v2ex.com/t/{topic.get('id')}",
+                summary=raw_body,
+                content=raw_body,
+                content_fetched=True,
+                mall=node_title if source_id == "v2ex_hardware" else "",
+                author=member,
+                replies=int(topic.get("replies") or 0),
+                published_ts=int(topic.get("created") or time.time()),
+            )
+            if item:
+                items.append(item)
+        if len(nodes) > 1:
+            await asyncio.sleep(0.25)
+    return last_code, items
+
+
+class AuthRequiredError(Exception):
+    """Raised when a source needs user-supplied Cookie or triggers anti-bot verification."""
+
+    def __init__(self, message: str, http_code: int = 0):
+        super().__init__(message)
+        self.http_code = http_code
+
+
+def _build_cred_headers(cred: dict[str, Any], referer: str = "") -> dict[str, str]:
+    headers = dict(HTTP_HEADERS)
+    if cred.get("user_agent"):
+        headers["User-Agent"] = cred["user_agent"]
+    if cred.get("cookie"):
+        headers["Cookie"] = cred["cookie"]
+    if referer:
+        headers["Referer"] = referer
+    return headers
+
+
+def _parse_discuz_date(text: str) -> int:
+    s = (text or "").strip()
+    now_dt = datetime.now(CN_TZ)
+    for fmt in ("%Y-%m-%d %H:%M", "%Y-%m-%d", "%Y-%m-%d %H:%M:%S"):
+        try:
+            dt = datetime.strptime(s, fmt).replace(tzinfo=CN_TZ)
+            return int(dt.timestamp())
+        except ValueError:
+            continue
+    m_min = re.search(r"(\d+)\s*分钟前", s)
+    if m_min:
+        return int((now_dt - timedelta(minutes=int(m_min.group(1)))).timestamp())
+    m_hr = re.search(r"(\d+)\s*小时前", s)
+    if m_hr:
+        return int((now_dt - timedelta(hours=int(m_hr.group(1)))).timestamp())
+    m_day = re.search(r"(\d+)\s*天前", s)
+    if m_day:
+        return int((now_dt - timedelta(days=int(m_day.group(1)))).timestamp())
+    return int(time.time())
+
+
+ENSHAN_BOARD_NAMES = {
+    "72": "OpenWrt固件",
+    "169": "软路由X86",
+    "73": "私有云NAS",
+    "80": "拆机乐园",
+    "158": "斐讯N1矿渣",
+    "88": "二手路由交换机",
+    "288": "二手数码存储",
+    "292": "二手软路由小主机",
+    "175": "边缘硬件矿渣",
+    "56": "硬件维修改造",
+}
+
+
+async def fetch_right_enshan(client: httpx.AsyncClient) -> tuple[int, list[dict[str, Any]]]:
+    """Crawl 恩山无线论坛 core subforums (OpenWrt/软路由/NAS/拆机/矿渣/二手) with optional user Cookie."""
+    base_url = "https://www.right.com.cn/forum/"
+    cred = get_credential("right_enshan")
+    fids_raw = (cred.get("extra") or {}).get("fids") or "72,169,73,80,158,88,288,292"
+    fids = [f.strip() for f in re.split(r"[,，\s]+", str(fids_raw)) if f.strip().isdigit()][:10]
+    if not fids:
+        fids = ["72", "169", "73", "80", "158", "88", "288", "292"]
+
+    hdrs = _build_cred_headers(cred, referer=base_url + "forum.php")
+    # Establish normal session cookie from homepage first
+    await client.get(base_url + "forum.php", headers=hdrs, timeout=15.0)
+
+    items: list[dict[str, Any]] = []
+    seen_hrefs: set[str] = set()
+    last_code = 200
+    now = int(time.time())
+
+    for fid in fids:
+        r = await client.get(f"{base_url}forum-{fid}-1.html", headers=hdrs, timeout=15.0)
+        last_code = r.status_code
+        if r.status_code != 200:
+            continue
+        soup = BeautifulSoup(r.text, "html.parser")
+        board_label = ENSHAN_BOARD_NAMES.get(fid, f"恩山fid:{fid}")
+        tbodies = soup.select("tbody[id^='normalthread_']")
+        for idx, tb in enumerate(tbodies[:15]):
+            a = tb.select_one("a.s.xst")
+            if not a:
+                continue
+            href = (a.get("href") or "").strip()
+            if not href:
+                continue
+            full_url = urljoin(base_url, href)
+            if full_url in seen_hrefs:
+                continue
+            title = a.get_text(" ", strip=True)
+            if not title or len(title) < 4:
+                continue
+            seen_hrefs.add(full_url)
+
+            author_el = tb.select_one("td.by cite a")
+            author = author_el.get_text(strip=True) if author_el else ""
+            reply_el = tb.select_one("td.num a")
+            replies = int(reply_el.get_text(strip=True)) if reply_el and reply_el.get_text(strip=True).isdigit() else 0
+            date_el = tb.select_one("td.by em span[title], td.by em span, td.by em")
+            date_raw = (date_el.get("title") or date_el.get_text(strip=True)) if date_el else ""
+            pub_ts = _parse_discuz_date(date_raw) if date_raw else (now - idx * 60)
+
+            item = _build_item(
+                source_id="right_enshan",
+                title=title,
+                url=full_url,
+                summary=f"恩山 · {board_label}",
+                mall=board_label,
+                author=author,
+                replies=replies,
+                published_ts=pub_ts,
+            )
+            if item:
+                items.append(item)
+        await asyncio.sleep(0.2)
+
+    return last_code, items
+
+
+async def fetch_bilibili_junk(client: httpx.AsyncClient) -> tuple[int, list[dict[str, Any]]]:
+    """Crawl Bilibili latest hardware bargain-hunting videos (works anonymously or with user Cookie)."""
+    cred = get_credential("bilibili_junk")
+    kw_raw = (cred.get("extra") or {}).get("keywords") or "数码捡垃圾,矿渣 NAS,软路由 捡垃圾,百元 准系统"
+    keywords = [k.strip() for k in re.split(r"[,，\n]+", str(kw_raw)) if k.strip()][:6]
+    if not keywords:
+        keywords = ["数码捡垃圾", "矿渣 NAS", "软路由 捡垃圾", "百元 准系统"]
+
+    base_hdrs = _build_cred_headers(cred, referer="https://www.bilibili.com/")
+    # If user didn't supply a Cookie, warm up search.bilibili.com to obtain normal anonymous buvid3/b_nut
+    if not cred.get("cookie"):
+        await client.get(
+            f"https://search.bilibili.com/all?keyword={quote(keywords[0])}&order=pubdate",
+            headers=base_hdrs,
+            timeout=15.0,
+        )
+
+    api_hdrs = _build_cred_headers(cred, referer="https://search.bilibili.com/")
+    items: list[dict[str, Any]] = []
+    seen_bv: set[str] = set()
+    last_code = 200
+
+    for kw in keywords:
+        url = (
+            "https://api.bilibili.com/x/web-interface/search/type"
+            f"?search_type=video&keyword={quote(kw)}&order=pubdate&page=1"
+        )
+        r = await client.get(url, headers=api_hdrs, timeout=15.0)
+        last_code = r.status_code
+        if r.status_code == 412:
+            raise AuthRequiredError("B站搜索触发 412 风控，请在「凭证」面板填写登录后的 B站 Cookie (含 SESSDATA/buvid3)", 412)
+        if r.status_code != 200:
+            continue
+        body = r.json()
+        if body.get("code") != 0:
+            continue
+        for v in (body.get("data") or {}).get("result") or []:
+            bvid = v.get("bvid") or ""
+            if not bvid or bvid in seen_bv:
+                continue
+            seen_bv.add(bvid)
+            title = _clean_text(v.get("title") or "", 160)
+            desc = _clean_text(v.get("description") or "", 220)
+            author = v.get("author") or ""
+            duration = v.get("duration") or ""
+            play = v.get("play") or 0
+            review = int(v.get("review") or 0)
+            pic = v.get("pic") or ""
+            if pic.startswith("//"):
+                pic = "https:" + pic
+            pub_ts = int(v.get("pubdate") or time.time())
+            summary_parts = [f"UP: {author}"] if author else []
+            if duration:
+                summary_parts.append(f"时长 {duration}")
+            if play:
+                summary_parts.append(f"{play} 播放")
+            if desc:
+                summary_parts.append(desc)
+
+            full_bili_body = "\n\n".join(
+                p for p in [
+                    " · ".join(summary_parts[:3]),
+                    f"视频标签：{v.get('tag')}" if v.get("tag") else "",
+                    desc,
+                ] if p
+            )
+
+            item = _build_item(
+                source_id="bilibili_junk",
+                title=title,
+                url=f"https://www.bilibili.com/video/{bvid}",
+                summary=" · ".join(summary_parts),
+                content=full_bili_body,
+                content_fetched=True,
+                mall=f"UP:{author[:8]}" if author else "B站视频",
+                image_url=pic,
+                author=author,
+                replies=review,
+                published_ts=pub_ts,
+            )
+            if item:
+                items.append(item)
+        await asyncio.sleep(0.25)
+
+    return last_code, items
+
+
+async def fetch_tieba_tuba(client: httpx.AsyncClient) -> tuple[int, list[dict[str, Any]]]:
+    """Crawl 百度贴吧 · 图拉丁吧 via Tieba's JSON feed API (getFrsData) using user-supplied Baidu Cookie."""
+    cred = get_credential("tieba_tuba")
+    if not cred.get("cookie"):
+        raise AuthRequiredError("尚未配置百度 Cookie：请在管理后台填入个人图拉丁吧 Cookie 后测试采集", 0)
+
+    bars_raw = (cred.get("extra") or {}).get("bars") or "图拉丁"
+    bars = [b.strip() for b in re.split(r"[,，\n]+", str(bars_raw)) if b.strip()][:4]
+    if not bars:
+        bars = ["图拉丁"]
+
+    hdrs = _build_cred_headers(cred, referer="https://tieba.baidu.com/")
+    items: list[dict[str, Any]] = []
+    seen_urls: set[str] = set()
+    last_code = 200
+    now = int(time.time())
+
+    for bar in bars:
+        api_url = (
+            "https://tieba.baidu.com/mg/f/getFrsData"
+            f"?kw={quote(bar)}&rn=35&pn=1&is_good=0&sort_type=0"
+        )
+        r = await client.get(api_url, headers=hdrs, timeout=15.0)
+        last_code = r.status_code
+        text = r.text or ""
+        if r.status_code in (403, 412) or "百度安全验证" in text or "wappass.baidu.com" in str(r.url):
+            raise AuthRequiredError(
+                f"触发百度安全验证 (HTTP {r.status_code})，请先在浏览器打开图拉丁吧通过验证后再更新 Cookie 与 UA",
+                r.status_code,
+            )
+        if r.status_code != 200:
+            continue
+
+        thread_list = []
+        try:
+            payload = r.json()
+            thread_list = ((payload.get("data") or {}).get("thread_list")) or []
+        except Exception:
+            thread_list = []
+
+        if not thread_list:
+            raise AuthRequiredError(
+                "未解析到帖子列表（可能 Cookie 已过期或触发登录校验），请刷新浏览器图拉丁吧后更新 Cookie",
+                r.status_code,
+            )
+
+        for idx, t in enumerate(thread_list):
+            tid = t.get("tid") or t.get("id")
+            if not tid:
+                continue
+            full_url = f"https://tieba.baidu.com/p/{tid}"
+            if full_url in seen_urls:
+                continue
+            title = (t.get("title") or "").strip()
+            if not title or any(skip in title for skip in ("百度贴吧活动", "吧规", "水楼")):
+                continue
+            seen_urls.add(full_url)
+
+            # Extract abstract text from Tieba's structured list
+            abstract_parts = []
+            raw_abs = t.get("abstract") or t.get("rich_abstract") or []
+            if isinstance(raw_abs, list):
+                for seg in raw_abs:
+                    if isinstance(seg, dict) and seg.get("text"):
+                        abstract_parts.append(str(seg["text"]))
+            elif isinstance(raw_abs, str):
+                abstract_parts.append(raw_abs)
+            summary = " ".join(abstract_parts).strip()
+
+            author_obj = t.get("author") or {}
+            author = (
+                author_obj.get("show_nickname")
+                or author_obj.get("name_show")
+                or author_obj.get("name")
+                or ""
+            )
+            replies = int(t.get("reply_num") or 0)
+            # Use last_time_int for active posts (create_time for pinned mega-threads so old stickies don't pin forever)
+            is_top = bool(t.get("is_top"))
+            pub_ts = int(t.get("create_time") or now) if is_top else int(t.get("last_time_int") or t.get("create_time") or (now - idx * 60))
+
+            # Optional first thumbnail from media list
+            img_url = ""
+            media = t.get("media") or []
+            if isinstance(media, list):
+                for m in media:
+                    if isinstance(m, dict) and (m.get("big_pic") or m.get("src_pic")):
+                        img_url = m.get("src_pic") or m.get("big_pic") or ""
+                        break
+
+            item = _build_item(
+                source_id="tieba_tuba",
+                title=title,
+                url=full_url,
+                summary=summary,
+                mall=f"{bar}吧",
+                image_url=img_url,
+                author=author,
+                replies=replies,
+                published_ts=pub_ts,
+            )
+            if item:
+                items.append(item)
+        await asyncio.sleep(0.25)
+
+    return last_code, items
+
+
+CHIPHELL_BOARD_NAMES = {
+    "2": "电脑讨论",
+    "240": "外设/键鼠",
+    "26": "开箱/败家",
+    "80": "掌设/数码",
+}
+
+
+async def fetch_chiphell(client: httpx.AsyncClient) -> tuple[int, list[dict[str, Any]]]:
+    """Crawl Chiphell using user-supplied browser Cookie + matching User-Agent (never bypasses WAF)."""
+    cred = get_credential("chiphell")
+    if not cred.get("cookie"):
+        raise AuthRequiredError("尚未配置 Chiphell Cookie：请点击右上角「凭证」填入个人 Cookie 及同浏览器 UA", 0)
+
+    fids_raw = (cred.get("extra") or {}).get("fids") or "2"
+    fids = [f.strip() for f in re.split(r"[,，\s]+", str(fids_raw)) if f.strip().isdigit()][:5]
+    if not fids:
+        fids = ["2"]
+
+    hdrs = _build_cred_headers(cred, referer="https://www.chiphell.com/")
+    items: list[dict[str, Any]] = []
+    seen_urls: set[str] = set()
+    last_code = 200
+    now = int(time.time())
+
+    for fid in fids:
+        url = f"https://www.chiphell.com/forum-{fid}-1.html"
+        r = await client.get(url, headers=hdrs, timeout=15.0)
+        last_code = r.status_code
+        if r.status_code in (403, 567) or "SafeLine" in (r.text or "") or len(r.text or "") < 12000:
+            raise AuthRequiredError(
+                f"Chiphell WAF 拦截 (HTTP {r.status_code})，请先在浏览器打开 Chiphell 完成加载，再复制最新 Cookie 并填入同浏览器 UA",
+                r.status_code,
+            )
+        soup = BeautifulSoup(r.text, "html.parser")
+        board_label = CHIPHELL_BOARD_NAMES.get(fid, f"CHH fid:{fid}")
+        tbodies = soup.select("tbody[id^='normalthread_']")
+        if not tbodies:
+            raise AuthRequiredError(
+                "未解析到 Chiphell 帖子列表（Cookie 可能已失效），请在浏览器刷新后重新复制 Cookie",
+                r.status_code,
+            )
+        for idx, tb in enumerate(tbodies[:25]):
+            a = tb.select_one("a.s.xst")
+            if not a:
+                continue
+            href = (a.get("href") or "").strip()
+            if not href:
+                continue
+            full_url = urljoin("https://www.chiphell.com/", href)
+            if full_url in seen_urls:
+                continue
+            seen_urls.add(full_url)
+
+            title = a.get_text(" ", strip=True)
+            author_el = tb.select_one("td.by cite a")
+            author = author_el.get_text(strip=True) if author_el else ""
+            reply_el = tb.select_one("td.num a")
+            replies = int(reply_el.get_text(strip=True)) if reply_el and reply_el.get_text(strip=True).isdigit() else 0
+            date_el = tb.select_one("td.by em span[title], td.by em span, td.by em")
+            date_raw = (date_el.get("title") or date_el.get_text(strip=True)) if date_el else ""
+            pub_ts = _parse_discuz_date(date_raw) if date_raw else (now - idx * 90)
+
+            item = _build_item(
+                source_id="chiphell",
+                title=title,
+                url=full_url,
+                summary=f"Chiphell · {board_label}",
+                mall=board_label,
+                author=author,
+                replies=replies,
+                published_ts=pub_ts,
+            )
+            if item:
+                items.append(item)
+        await asyncio.sleep(0.3)
+
+    return last_code, items
+
+
+# Dispatcher mapping source_id -> coroutine factory
+async def crawl_single_source(client: httpx.AsyncClient, source_id: str) -> dict[str, Any]:
+    t0 = time.perf_counter()
+    http_code = 0
+    try:
+        if source_id == "smzdm_digital":
+            http_code, items = await fetch_smzdm_digital(client)
+        elif source_id == "smzdm_haitao":
+            http_code, items = await fetch_rss_source(client, "smzdm_haitao", "https://haitao.smzdm.com/feed", 35)
+        elif source_id == "smzdm_post":
+            http_code, items = await fetch_rss_source(client, "smzdm_post", "https://post.smzdm.com/feed", 35)
+        elif source_id == "v2ex_all4all":
+            http_code, items = await fetch_v2ex_nodes(client, "v2ex_all4all", ["all4all"])
+        elif source_id == "v2ex_deals":
+            http_code, items = await fetch_v2ex_nodes(client, "v2ex_deals", ["deals"])
+        elif source_id == "v2ex_hardware":
+            http_code, items = await fetch_v2ex_nodes(
+                client, "v2ex_hardware", ["hardware", "nas", "homelab", "openwrt", "router", "pi"]
+            )
+        elif source_id == "right_enshan":
+            http_code, items = await fetch_right_enshan(client)
+        elif source_id == "bilibili_junk":
+            http_code, items = await fetch_bilibili_junk(client)
+        elif source_id == "tieba_tuba":
+            http_code, items = await fetch_tieba_tuba(client)
+        elif source_id == "chiphell":
+            http_code, items = await fetch_chiphell(client)
+        elif source_id == "nodeseek":
+            http_code, items = await fetch_rss_source(client, "nodeseek", "https://rss.nodeseek.com/", 30)
+        elif source_id == "expreview":
+            http_code, items = await fetch_rss_source(client, "expreview", "https://www.expreview.com/rss.php", 25)
+        elif source_id == "ithome":
+            http_code, items = await fetch_rss_source(client, "ithome", "https://www.ithome.com/rss/", 45)
+        elif source_id == "sth":
+            http_code, items = await fetch_rss_source(client, "sth", "https://www.servethehome.com/feed/", 15)
+        elif source_id == "cnx_software":
+            http_code, items = await fetch_rss_source(client, "cnx_software", "https://www.cnx-software.com/feed/", 20)
+        elif source_id == "liliputing":
+            http_code, items = await fetch_rss_source(client, "liliputing", "https://liliputing.com/feed/", 20)
+        else:
+            raise ValueError(f"Unknown source_id: {source_id}")
+
+        saved = upsert_items(items)
+        latency_ms = int((time.perf_counter() - t0) * 1000)
+        status = "ok" if http_code == 200 else "warn"
+        record_source_run(source_id, status, http_code, latency_ms, len(items), saved)
+        return {
+            "source_id": source_id,
+            "status": status,
+            "http_code": http_code,
+            "latency_ms": latency_ms,
+            "fetched": len(items),
+            "saved": saved,
+            "samples": [it["title"] for it in items[:3]],
+        }
+    except AuthRequiredError as exc:
+        latency_ms = int((time.perf_counter() - t0) * 1000)
+        record_source_run(source_id, "need_auth", exc.http_code, latency_ms, 0, 0, str(exc))
+        return {
+            "source_id": source_id,
+            "status": "need_auth",
+            "http_code": exc.http_code,
+            "latency_ms": latency_ms,
+            "fetched": 0,
+            "saved": 0,
+            "error": str(exc),
+        }
+    except Exception as exc:
+        latency_ms = int((time.perf_counter() - t0) * 1000)
+        record_source_run(source_id, "error", http_code, latency_ms, 0, 0, f"{type(exc).__name__}: {exc}")
+        return {
+            "source_id": source_id,
+            "status": "error",
+            "http_code": http_code,
+            "latency_ms": latency_ms,
+            "fetched": 0,
+            "saved": 0,
+            "error": str(exc),
+        }
+
+
+async def fetch_item_detail_body(client: httpx.AsyncClient, item: dict[str, Any]) -> str:
+    """Fetch full post/deal body for list-only sources (Tieba, Enshan, SMZDM, Chiphell)."""
+    sid = item.get("source_id", "")
+    url = item.get("url", "")
+    if not url:
+        return ""
+
+    try:
+        if sid == "tieba_tuba":
+            m = re.search(r"/p/(\d+)", url)
+            if not m:
+                return ""
+            tid = m.group(1)
+            cred = get_credential("tieba_tuba")
+            if not cred.get("cookie"):
+                return ""
+            hdrs = _build_cred_headers(cred, referer="https://tieba.baidu.com/")
+            r = await client.get(f"https://tieba.baidu.com/mg/p/getPbData?kz={tid}&rn=6&pn=1", headers=hdrs, timeout=14.0)
+            if r.status_code != 200:
+                return ""
+            posts = ((r.json().get("data") or {}).get("post_list")) or []
+            chunks: list[str] = []
+            for idx, p in enumerate(posts[:3]):
+                parts = []
+                for seg in p.get("content") or []:
+                    if isinstance(seg, dict) and seg.get("text"):
+                        t_seg = re.sub(r"image_emoticon\d+", "", str(seg["text"]))
+                        t_seg = _clean_body(t_seg, 1500)
+                        if t_seg:
+                            parts.append(t_seg)
+                txt = " ".join(x for x in parts if x).strip()
+                if txt:
+                    prefix = "" if idx == 0 else f"【热评{idx}】"
+                    chunks.append(prefix + txt)
+            return "\n\n".join(chunks)[:4000]
+
+        if sid == "right_enshan":
+            cred = get_credential("right_enshan")
+            hdrs = _build_cred_headers(cred, referer="https://www.right.com.cn/forum/forum.php")
+            r = await client.get(url, headers=hdrs, timeout=14.0)
+            if r.status_code != 200:
+                return ""
+            soup = BeautifulSoup(r.text, "html.parser")
+            tf = soup.select_one("td.t_f")
+            if not tf:
+                return ""
+            for junk in tf.select("i.pstatus, .quote, .jammer, script, style, ignore_js_op"):
+                junk.decompose()
+            return _clean_body(str(tf), 4000)
+
+        if sid == "chiphell":
+            cred = get_credential("chiphell")
+            if not cred.get("cookie"):
+                return ""
+            hdrs = _build_cred_headers(cred, referer="https://www.chiphell.com/")
+            r = await client.get(url, headers=hdrs, timeout=14.0)
+            if r.status_code != 200 or len(r.text) < 10000:
+                return ""
+            soup = BeautifulSoup(r.text, "html.parser")
+            tf = soup.select_one("td.t_f")
+            if not tf:
+                return ""
+            for junk in tf.select("i.pstatus, .quote, .jammer, script, style, ignore_js_op"):
+                junk.decompose()
+            return _clean_body(str(tf), 4000)
+
+        if sid in ("smzdm_digital", "smzdm_haitao", "smzdm_post"):
+            hdrs = {**HTTP_HEADERS, "Referer": "https://faxian.smzdm.com/"}
+            r = await client.get(url, headers=hdrs, timeout=14.0)
+            if r.status_code != 200:
+                return ""
+            soup = BeautifulSoup(r.text, "html.parser")
+            blocks = soup.select(".txt-detail, .baoliao-block, .item-preferential .describe, article.txt-detail, .article-content")
+            if blocks:
+                texts = [_clean_body(str(b), 2500) for b in blocks]
+                joined = "\n\n".join(t for t in texts if len(t) > 15)
+                if joined:
+                    return joined[:4000]
+            # Fallback to preferential item-box minus breadcrumbs
+            box = soup.select_one(".item-box.item-preferential, .detail-content")
+            if box:
+                for junk in box.select(".crumbs, .operate_box, .qrcode, script, style"):
+                    junk.decompose()
+                return _clean_body(str(box), 4000)
+            return ""
+    except Exception:
+        return ""
+    return ""
+
+
+async def enrich_missing_contents(
+    limit: int = 20,
+    source_id: str | None = None,
+    item_rows: list[dict[str, Any]] | None = None,
+) -> dict[str, int]:
+    """Politely fetch full post bodies for items whose content hasn't been captured yet."""
+    targets = item_rows if item_rows is not None else get_items_needing_content(limit=limit, source_id=source_id)
+    targets = [t for t in targets if not t.get("content_fetched")]
+    if not targets:
+        return {"checked": 0, "enriched": 0}
+
+    sem = asyncio.Semaphore(3)
+    enriched = 0
+
+    async with httpx.AsyncClient(headers=HTTP_HEADERS, follow_redirects=True, timeout=15.0) as client:
+        # Warm up Enshan session once if any Enshan item is in batch
+        if any(t.get("source_id") == "right_enshan" for t in targets):
+            try:
+                ehdrs = _build_cred_headers(get_credential("right_enshan"), referer="https://www.right.com.cn/forum/forum.php")
+                await client.get("https://www.right.com.cn/forum/forum.php", headers=ehdrs, timeout=10.0)
+            except Exception:
+                pass
+
+        async def _worker(row: dict[str, Any]) -> bool:
+            async with sem:
+                body = await fetch_item_detail_body(client, row)
+                await asyncio.sleep(0.2)
+                if body:
+                    pt, pc = extract_price(row.get("title") or "", summary=body)
+                    tags = extract_tags(row.get("title") or "", body, price_cny=pc if pc is not None else row.get("price_cny"))
+                    score = compute_junk_score(
+                        row.get("source_id") or "",
+                        row.get("title") or "",
+                        pc if pc is not None else row.get("price_cny"),
+                        tags,
+                        replies=int(row.get("replies") or 0),
+                    )
+                    update_item_content(row["id"], body, price_text=pt, price_cny=pc, tags=tags, junk_score=score)
+                    return True
+                # Mark as attempted with existing summary so we don't spin infinitely on unreachable posts
+                update_item_content(row["id"], row.get("summary") or "")
+                return False
+
+        flags = await asyncio.gather(*(_worker(r) for r in targets))
+        enriched = sum(1 for ok in flags if ok)
+
+    return {"checked": len(targets), "enriched": enriched}
+
+
+async def crawl_all_sources(source_ids: list[str] | None = None, enrich_limit: int = 16) -> list[dict[str, Any]]:
+    targets = source_ids or list(SOURCE_MAP.keys())
+    sem = asyncio.Semaphore(5)
+
+    async def _bounded(client: httpx.AsyncClient, sid: str):
+        async with sem:
+            return await crawl_single_source(client, sid)
+
+    async with httpx.AsyncClient(headers=HTTP_HEADERS, follow_redirects=True, timeout=18.0) as client:
+        results = await asyncio.gather(*(_bounded(client, sid) for sid in targets))
+
+    if enrich_limit > 0:
+        sid_filter = targets[0] if len(targets) == 1 else None
+        try:
+            await enrich_missing_contents(limit=enrich_limit, source_id=sid_filter)
+        except Exception:
+            pass
+
+    return list(results)

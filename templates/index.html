@@ -1,0 +1,262 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>拾荒台 // BINLOG — 垃圾佬电子设备情报站</title>
+  <meta name="description" content="极简高速的垃圾佬电子设备聚合站：实时汇聚什么值得买、V2EX二手、恩山无线论坛、NodeSeek、超能网与海外洋垃圾小主机情报。">
+  <script>
+    (function(){
+      var t = localStorage.getItem('binlog-theme');
+      if (t === 'dark' || (!t && window.matchMedia('(prefers-color-scheme: dark)').matches)) {
+        document.documentElement.dataset.theme = 'dark';
+      }
+    })();
+  </script>
+  <link rel="stylesheet" href="/static/style.css?v={{ asset_v }}">
+</head>
+<body>
+  <header class="topbar">
+    <div class="container topbar-inner">
+      <div class="brand-group">
+        <a class="brand" href="/" aria-label="拾荒台首页">
+          <span class="brand-mark" aria-hidden="true"></span>
+          <span class="brand-cn">拾荒台</span>
+          <span class="brand-en">BINLOG</span>
+        </a>
+      </div>
+
+      <div class="search-wrap">
+        <svg class="search-ico" viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+          <circle cx="9" cy="9" r="6"></circle><path d="M13.8 13.8L18 18" stroke-linecap="round"></path>
+        </svg>
+        <input
+          type="search"
+          id="searchInput"
+          value="{{ active_q }}"
+          placeholder="搜型号、关键词：N100 / OpenWrt / SSD / 交换机 / 矿渣..."
+          autocomplete="off"
+          aria-label="搜索电子设备与好价"
+        >
+        <kbd class="kbd-hint" aria-hidden="true">/</kbd>
+      </div>
+
+      <div class="actions">
+        <button type="button" class="btn btn-ghost" id="btnSaved" title="查看本地收藏夹">
+          <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">
+            <path d="M5 3.5h10a1 1 0 0 1 1 1v12.2l-6-3.4-6 3.4V4.5a1 1 0 0 1 1-1z"/>
+          </svg>
+          <span class="btn-label">收藏</span>
+          <span class="badge-count" id="savedCount">0</span>
+        </button>
+        <button type="button" class="btn btn-icon" id="btnTheme" title="切换亮/暗工作台主题" aria-label="切换主题">
+          <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">
+            <circle cx="10" cy="10" r="4"/><path d="M10 2.5v2M10 15.5v2M2.5 10h2M15.5 10h2M4.7 4.7l1.4 1.4M13.9 13.9l1.4 1.4M15.3 4.7l-1.4 1.4M6.1 13.9l-1.4 1.4" stroke-linecap="round"/>
+          </svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main class="container main-wrap">
+    <!-- Category Strip -->
+    <nav class="cat-bar" id="catBar" aria-label="信息分类">
+      {% for cat in categories %}
+      <button
+        type="button"
+        class="cat-tab {% if active_category == cat.id %}is-active{% endif %}"
+        data-cat="{{ cat.id }}"
+        title="{{ cat.desc }} (快捷键 {{ loop.index }})"
+      >
+        <span class="cat-name">{{ cat.label }}</span>
+        <span class="cat-num" data-cat-count="{{ cat.id }}">{{ stats.category_counts.get(cat.id, 0) }}</span>
+      </button>
+      {% endfor %}
+    </nav>
+
+    <!-- Precision Filter Toolbar -->
+    <section class="toolbar" aria-label="筛选与排序">
+      <div class="price-group" id="priceGroup">
+        <span class="tool-label">预算</span>
+        <button type="button" class="chip {% if not active_max_price %}is-active{% endif %}" data-max-price="">不限</button>
+        <button type="button" class="chip chip-bargain {% if active_max_price == 100 %}is-active{% endif %}" data-max-price="100">≤¥100 白菜</button>
+        <button type="button" class="chip {% if active_max_price == 300 %}is-active{% endif %}" data-max-price="300">≤¥300 捡漏</button>
+        <button type="button" class="chip {% if active_max_price == 1000 %}is-active{% endif %}" data-max-price="1000">≤¥1000</button>
+        <button type="button" class="chip" id="btnHasPrice" data-has-price="0">仅看有标价</button>
+      </div>
+
+      <div class="toolbar-right">
+        <select id="dealTypeSelect" class="mini-select" aria-label="按呈现形式筛选">
+          <option value="">全部形式</option>
+          {% for dt in deal_types %}
+          <option value="{{ dt }}" {% if active_deal_type == dt %}selected{% endif %}>{{ dt }}</option>
+          {% endfor %}
+        </select>
+
+        <div class="seg-sort" id="sortGroup" role="group" aria-label="排序方式">
+          <button type="button" class="seg-btn {% if active_sort == 'latest' %}is-active{% endif %}" data-sort="latest">最新</button>
+          <button type="button" class="seg-btn {% if active_sort == 'score' %}is-active{% endif %}" data-sort="score">含金量</button>
+          <button type="button" class="seg-btn {% if active_sort == 'price_asc' %}is-active{% endif %}" data-sort="price_asc">低价</button>
+        </div>
+
+        <label class="thumb-toggle" title="默认无图极速加载，勾选可查看部分好价缩略图">
+          <input type="checkbox" id="toggleThumbs">
+          <span>缩略图</span>
+        </label>
+      </div>
+    </section>
+
+    <!-- Status Summary Line -->
+    <div class="feed-meta-bar">
+      <div class="feed-meta-left" id="feedSummary">
+        共 <strong id="resultTotal">{{ initial_total }}</strong> 条匹配情报
+      </div>
+      <div class="feed-meta-right">
+        <span class="shortcut-hint"><kbd>j</kbd>/<kbd>k</kbd> 移动 · <kbd>e</kbd> 正文研报 · <kbd>o</kbd> 原帖 · <kbd>s</kbd> 收藏</span>
+      </div>
+    </div>
+
+    <!-- Spec-List Feed Table (SSR Pre-rendered for Instant First Paint) -->
+    <section class="feed-board" id="feedBoard" aria-live="polite">
+      <ul class="feed-list" id="feedList">
+        {% if initial_items %}
+          {% for item in initial_items %}
+          <li class="feed-row" data-id="{{ item.id }}" data-url="{{ item.url }}" data-title="{{ item.title }}">
+            <div class="col-price">
+              {% if item.price_text %}
+                <span class="price-val {% if item.price_cny is not none and item.price_cny <= 100 %}is-bargain{% endif %}">{{ item.price_text }}</span>
+              {% else %}
+                <span class="price-stamp stamp-{{ item.category }}">
+                  {% if item.category == 'secondhand' %}二手{% elif item.category == 'minipc_nas' %}矿渣/网{% elif item.category == 'tinker' %}刷机折腾{% elif item.category == 'diy_parts' %}DIY配件{% elif item.category == 'overseas' %}海外{% else %}好价{% endif %}
+                </span>
+              {% endif %}
+            </div>
+
+            <div class="col-thumb" hidden>
+              {% if item.image_url %}
+              <img src="{{ item.image_url }}" alt="" loading="lazy" decoding="async" referrerpolicy="no-referrer" width="44" height="44">
+              {% endif %}
+            </div>
+
+            <div class="col-main">
+              <div class="row-title-line">
+                {% if item.deal_type %}
+                <span class="deal-type-badge">{{ item.deal_type }}</span>
+                {% endif %}
+                <a class="row-title" href="{{ item.url }}" target="_blank" rel="noopener noreferrer">{{ item.title }}</a>
+                {% if item.price_note %}
+                <span class="price-note-inline">{{ item.price_note }}</span>
+                {% endif %}
+              </div>
+              {% if item.ai_summary %}
+              <div class="row-ai-line">
+                {% if item.worth_stars %}
+                <span class="star-pill" title="AI 推荐星级">★{{ item.worth_stars }}</span>
+                {% endif %}
+                <span>{{ item.ai_summary }}</span>
+              </div>
+              {% endif %}
+              <div class="row-sub-line">
+                <span class="src-pill">{{ item.source_name }}</span>
+                {% if item.mall and item.mall != item.source_name %}
+                <span class="mall-text">{{ item.mall }}</span>
+                {% endif %}
+                {% for hw in item.hardware %}
+                <span class="hw-chip">{{ hw }}</span>
+                {% endfor %}
+                {% for tag in item.tags %}
+                <span class="hw-tag {% if tag == '百元白菜' %}hw-tag-hot{% endif %}">{{ tag }}</span>
+                {% endfor %}
+                {% if item.replies > 0 %}
+                <span class="reply-stat">{{ item.replies }} 讨论</span>
+                {% endif %}
+                {% if item.has_content or item.ai_summary or item.summary %}
+                <button type="button" class="expand-btn" data-open-reader="{{ item.id }}">
+                  {% if item.llm_status == 'done' %}AI研报/正文{% elif item.has_content %}看正文{% else %}摘要{% endif %}
+                </button>
+                {% endif %}
+              </div>
+            </div>
+
+            <div class="col-right">
+              <time class="rel-time" datetime="{{ item.published_ts }}">{{ item.published_ts | reltime }}</time>
+              <div class="row-ops">
+                <button type="button" class="op-btn op-star" data-star-id="{{ item.id }}" title="加入本地收藏夹 (s)" aria-label="收藏">
+                  <svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M5 3.5h10a1 1 0 0 1 1 1v12.2l-6-3.4-6 3.4V4.5a1 1 0 0 1 1-1z"/></svg>
+                </button>
+                <a class="op-btn op-goofish" href="https://www.goofish.com/search?q={{ item.title[:22] | urlencode }}" target="_blank" rel="noopener noreferrer" title="去闲鱼比价/搜二手">闲鱼</a>
+              </div>
+            </div>
+          </li>
+          {% endfor %}
+        {% else %}
+          <li class="empty-state">
+            <p class="empty-title">当前筛选条件下暂无情报</p>
+            <p class="empty-desc">尝试放宽价格上限、切换「全部」分类，或点击右上角「采集」获取最新数据。</p>
+          </li>
+        {% endif %}
+      </ul>
+
+      <div class="load-more-wrap" id="loadMoreWrap" {% if initial_items|length >= initial_total %}hidden{% endif %}>
+        <button type="button" class="btn btn-more" id="btnLoadMore">加载更多情报</button>
+      </div>
+    </section>
+
+    <!-- External Portal Strip -->
+    <section class="portal-box" aria-label="外部快捷直达检索">
+      <div class="portal-head">
+        <span class="portal-title">外部带词快捷传送门</span>
+        <span class="portal-sub">输入顶部搜索词会自动带入以下平台检索，方便快速跨站比价</span>
+      </div>
+      <div class="portal-links" id="portalLinks">
+        {% for p in manual_portals %}
+        <a
+          class="portal-chip"
+          data-url-tpl="{{ p.url_tpl }}"
+          data-default-q="{{ p.default_q }}"
+          href="{{ p.url_tpl.replace('{q}', p.default_q | urlencode) }}"
+          target="_blank"
+          rel="noopener noreferrer"
+          title="{{ p.reason }}"
+        >
+          <span class="portal-name">{{ p.name }}</span>
+          <span class="portal-arrow" aria-hidden="true">↗</span>
+        </a>
+        {% endfor %}
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <div class="container footer-inner">
+      <span>拾荒台 // BINLOG · 每 {{ refresh_minutes }} 分钟后台自动增量采集 · 纯原生无框架渲染</span>
+      <span>预算百元，战未来</span>
+    </div>
+  </footer>
+
+  <!-- Source Telemetry & Research Slide-over Drawer -->
+  <div class="drawer-backdrop" id="drawerBackdrop" hidden></div>
+  <aside class="drawer" id="infoDrawer" aria-hidden="true">
+    <div class="drawer-head">
+      <h2 id="drawerTitle">信源监控与调研</h2>
+      <button type="button" class="btn btn-icon" id="btnCloseDrawer" aria-label="关闭面板">✕</button>
+    </div>
+    <div class="drawer-body" id="drawerBody"></div>
+  </aside>
+
+  <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+
+  <script>
+    window.__BINLOG_INIT__ = {
+      category: {{ active_category | tojson }},
+      deal_type: {{ active_deal_type | tojson }},
+      q: {{ active_q | tojson }},
+      max_price: {{ active_max_price | tojson }},
+      sort: {{ active_sort | tojson }},
+      total: {{ initial_total }},
+      loaded: {{ initial_items | length }}
+    };
+  </script>
+  <script src="/static/app.js?v={{ asset_v }}" defer></script>
+</body>
+</html>

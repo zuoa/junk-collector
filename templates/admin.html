@@ -1,0 +1,190 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>管理后台 — 拾荒台 // BINLOG</title>
+  <meta name="robots" content="noindex,nofollow">
+  <script>
+    (function(){
+      var t = localStorage.getItem('binlog-theme');
+      if (t === 'dark' || (!t && window.matchMedia('(prefers-color-scheme: dark)').matches)) {
+        document.documentElement.dataset.theme = 'dark';
+      }
+    })();
+  </script>
+  <link rel="stylesheet" href="/static/style.css?v={{ asset_v }}">
+</head>
+<body>
+  <header class="topbar">
+    <div class="container topbar-inner" style="justify-content:space-between">
+      <div class="brand-group">
+        <a class="brand" href="/admin">
+          <span class="brand-mark" aria-hidden="true"></span>
+          <span class="brand-cn">拾荒台</span>
+          <span class="brand-en">ADMIN</span>
+        </a>
+        <div class="telemetry-pill" style="cursor:default">
+          <span class="led led-on"></span>
+          <span id="adminSummary">{{ online_sources }}/{{ total_sources }} 源在线 · {{ stats.total }} 条 · 每 {{ refresh_minutes }} 分钟自动采集</span>
+        </div>
+      </div>
+
+      <div class="actions">
+        <button type="button" class="btn btn-primary" id="btnCrawlAll">
+          <svg class="spin-target" viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true">
+            <path d="M16.5 10a6.5 6.5 0 1 1-1.6-4.3M16.5 3.5v3.2h-3.2" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+          <span id="btnCrawlAllText">全量采集</span>
+        </button>
+        <a class="btn" href="/">前台首页</a>
+        <button type="button" class="btn" id="btnLogout">退出登录</button>
+        <button type="button" class="btn btn-icon" id="btnTheme" title="切换主题" aria-label="切换主题">
+          <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">
+            <circle cx="10" cy="10" r="4"/><path d="M10 2.5v2M10 15.5v2M2.5 10h2M15.5 10h2M4.7 4.7l1.4 1.4M13.9 13.9l1.4 1.4M15.3 4.7l-1.4 1.4M6.1 13.9l-1.4 1.4" stroke-linecap="round"/>
+          </svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main class="container main-wrap">
+    <!-- Section 1: LLM Intelligence Provider Configuration -->
+    <section class="admin-section">
+      <div class="admin-section-head">
+        <h2>大语言模型 (LLM) 情报分析配置</h2>
+        <span class="admin-section-sub" id="llmStatsLine">正在读取正文与 AI 分析进度...</span>
+      </div>
+      <form class="cred-card" id="llmForm" style="background:var(--bg-surface)">
+        <div class="llm-grid">
+          <div class="cred-field">
+            <div class="cred-label-row">
+              <label for="llmBaseUrl">API Base URL（兼容所有 OpenAI 格式接口）</label>
+              <span class="preset-row">
+                <button type="button" class="expand-btn" data-llm-preset="https://api.openai.com/v1|gpt-4o-mini">OpenAI</button>
+                <button type="button" class="expand-btn" data-llm-preset="https://api.deepseek.com/v1|deepseek-chat">DeepSeek</button>
+                <button type="button" class="expand-btn" data-llm-preset="https://api.siliconflow.cn/v1|Qwen/Qwen2.5-7B-Instruct">硅基流动</button>
+                <button type="button" class="expand-btn" data-llm-preset="http://127.0.0.1:11434/v1|qwen2.5:7b">Ollama</button>
+              </span>
+            </div>
+            <input class="cred-input" id="llmBaseUrl" name="api_base_url" type="url" placeholder="https://api.openai.com/v1" required>
+          </div>
+
+          <div class="cred-field">
+            <div class="cred-label-row">
+              <label for="llmApiKey">API Key</label>
+              <span id="llmKeyStatus">未配置</span>
+            </div>
+            <input class="cred-input" id="llmApiKey" name="api_key" type="password" autocomplete="off" placeholder="sk-...（已保存时留空保持不变）">
+          </div>
+
+          <div class="cred-field">
+            <div class="cred-label-row">
+              <label for="llmModel">模型名称 (Model)</label>
+              <span>推荐轻量高性价比模型</span>
+            </div>
+            <input class="cred-input" id="llmModel" name="model" type="text" placeholder="gpt-4o-mini / deepseek-chat" required>
+          </div>
+
+          <div class="cred-field">
+            <div class="cred-label-row">
+              <label>批量控制与自动触发</label>
+              <span>防止单次消耗过多 Token</span>
+            </div>
+            <div class="llm-inline-controls">
+              <label class="thumb-toggle" style="font-weight:500">
+                <input type="checkbox" id="llmEnabled" name="enabled">
+                <span>采集后自动 AI 分析</span>
+              </label>
+              <label class="llm-num-label">每次上限 <input class="cred-input llm-num" id="llmBatch" name="batch_size" type="number" min="1" max="50" value="12"></label>
+              <label class="llm-num-label">并发 <input class="cred-input llm-num" id="llmConc" name="concurrency" type="number" min="1" max="6" value="3"></label>
+            </div>
+          </div>
+        </div>
+
+        <p class="cred-guide" style="margin-top:4px">
+          分析维度：自动结合<strong>完整正文</strong>提取「一句话结论」「主要硬件/芯片」「精准到手价与入手条件」「呈现形式（好价爆料/个人二手/刷机固件/拆机评测/改装教程/避坑求助）」「精选标签」「避坑/折腾建议」与「1–5 星推荐度」。
+        </p>
+
+        <div class="cred-actions">
+          <button type="submit" class="btn btn-primary" id="btnLlmSaveTest">保存并测试连通</button>
+          <button type="button" class="btn" id="btnLlmAnalyze">立即批量分析待处理</button>
+          <button type="button" class="btn" id="btnEnrichBody">补抓未采集正文 (25条)</button>
+          <button type="button" class="btn" id="btnLlmClearKey" hidden>清除 API Key</button>
+        </div>
+        <div class="cred-feedback" id="llmFeedback" hidden></div>
+      </form>
+    </section>
+
+    <!-- Section 2: Cookie Credentials -->
+    <section class="admin-section">
+      <div class="admin-section-head">
+        <h2>信源 Cookie 凭证配置</h2>
+        <span class="admin-section-sub">仅管理员可见与修改；所有凭证仅保存于本机 <code>data/binlog.db</code>，前台访客无法访问。</span>
+      </div>
+      <div class="cred-grid" id="credGrid">
+        <p style="color:var(--ink-muted)">正在加载凭证配置...</p>
+      </div>
+    </section>
+
+    <!-- Section 2: All 16 Sources Telemetry & Single Crawl -->
+    <section class="admin-section">
+      <div class="admin-section-head">
+        <h2>全量信源监控与单源调度</h2>
+        <span class="admin-section-sub">查看每个信源的真实 HTTP 状态、延迟、入库量与报错诊断，支持按单源触发采集。</span>
+      </div>
+      <div class="feed-board admin-table-wrap">
+        <table class="admin-table">
+          <thead>
+            <tr>
+              <th>信源</th>
+              <th>协议</th>
+              <th>状态 / 延迟</th>
+              <th>库内 / 本次命中</th>
+              <th>上次运行</th>
+              <th>操作</th>
+            </tr>
+          </thead>
+          <tbody id="sourceTableBody">
+            <tr><td colspan="6" style="text-align:center;color:var(--ink-muted)">加载中...</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- Section 3: Password Management -->
+    <section class="admin-section">
+      <div class="admin-section-head">
+        <h2>后台安全与密码设置</h2>
+        <span class="admin-section-sub">支持通过环境变量 <code>BINLOG_ADMIN_PASSWORD</code> 托管密码，或在此直接修改本地哈希密码。</span>
+      </div>
+      <div class="cred-card" style="max-width:480px">
+        {% if env_password_active %}
+          <p class="cred-guide" style="margin:0">
+            当前管理员密码由环境变量 <code>BINLOG_ADMIN_PASSWORD</code> 接管，如需修改请更新环境变量并重启服务。
+          </p>
+        {% else %}
+          <form id="pwForm">
+            <div class="cred-field">
+              <div class="cred-label-row"><label for="curPw">当前密码</label></div>
+              <input class="cred-input" id="curPw" type="password" required>
+            </div>
+            <div class="cred-field">
+              <div class="cred-label-row"><label for="newPw">新密码（至少 6 位）</label></div>
+              <input class="cred-input" id="newPw" type="password" minlength="6" required>
+            </div>
+            <div class="cred-actions">
+              <button type="submit" class="btn btn-primary" id="pwSubmitBtn">更新管理员密码</button>
+            </div>
+            <div class="cred-feedback" id="pwMsg" hidden></div>
+          </form>
+        {% endif %}
+      </div>
+    </section>
+  </main>
+
+  <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+
+  <script src="/static/admin.js?v={{ asset_v }}" defer></script>
+</body>
+</html>

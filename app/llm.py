@@ -1,0 +1,300 @@
+"""OpenAI-compatible LLM analyzer for 垃圾佬 hardware intelligence extraction."""
+
+import asyncio
+import json
+import re
+import time
+from typing import Any, Optional
+
+import httpx
+
+from app.crawlers import enrich_missing_contents
+from app.db import (
+    get_item_by_id,
+    get_items_pending_llm,
+    get_llm_config,
+    mark_item_llm_error,
+    save_item_llm_analysis,
+)
+
+DEAL_TYPES = ("好价爆料", "个人二手", "刷机固件", "拆机评测", "改装教程", "避坑求助")
+
+SYSTEM_PROMPT = """你是一名资深中文数码硬件玩家（“垃圾佬”），擅长从电商好价、二手闲置、路由器/NAS 刷机帖、拆机评测和洋垃圾情报中提取高价值结构化信息。
+请严格仅输出一个合法的 JSON 对象（不要输出 markdown 代码块外的任何说明文字），包含以下字段：
+{
+  "one_liner": "一句话核心结论（<=45字，去标题党，直击物品、核心规格、价格或折腾价值）",
+  "hardware": ["主要硬件或核心芯片型号，最多4个，例如 N100、I226-V、AX3000T、RX580、RTL9617"],
+  "price_text": "精准标价，如 ¥65 或 $199；若正文与标题均无明确价格则留空字符串",
+  "price_cny": 65,
+  "price_note": "入手条件/成色/坑点简注，如 明盘包邮·无电源 或 需国补+淘金币；无则留空",
+  "deal_type": "必须从以下6选1：好价爆料 | 个人二手 | 刷机固件 | 拆机评测 | 改装教程 | 避坑求助",
+  "category": "必须从以下6选1：deals | secondhand | minipc_nas | diy_parts | tinker | overseas",
+  "tags": ["2到4个精炼短标签，每个<=6字，如 百元白菜、OpenWrt、准系统、低功耗、PoE、可刷机"],
+  "verdict": "给垃圾佬的实操建议或避坑提醒（<=60字，具体指出性价比、可玩性或潜在坑点）",
+  "worth_stars": 4,
+  "junk_score": 82
+}
+规则：
+- 若无价格，price_text 设为 ""，price_cny 设为 null。
+- 若价格为美元等外币，price_text 保留原币种（如 $199），price_cny 折算为人民币近似数字。
+- worth_stars 为 1-5 的整数，junk_score 为 1-100 的整数，综合性价比、折腾价值和稀缺度评分。"""
+
+_JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.S | re.I)
+_llm_lock = asyncio.Lock()
+
+
+def _endpoint_url(base_url: str) -> str:
+    base = (base_url or "https://api.openai.com/v1").strip().rstrip("/")
+    if base.endswith("/chat/completions"):
+        return base
+    return f"{base}/chat/completions"
+
+
+def _extract_json_object(raw_text: str) -> dict[str, Any]:
+    text = (raw_text or "").strip()
+    if not text:
+        raise ValueError("模型返回内容为空")
+    # Strip <think>...</think> blocks from reasoning models (e.g. DeepSeek-R1 / QwQ)
+    text = re.sub(r"(?is)<think>.*?</think>", "", text).strip()
+
+    m = _JSON_FENCE_RE.search(text)
+    if m:
+        text = m.group(1).strip()
+
+    try:
+        obj = json.loads(text)
+        if isinstance(obj, dict):
+            return obj
+    except json.JSONDecodeError:
+        pass
+
+    start = text.find("{")
+    end = text.rfind("}")
+    if start != -1 and end > start:
+        obj = json.loads(text[start : end + 1])
+        if isinstance(obj, dict):
+            return obj
+    raise ValueError(f"无法解析模型返回的 JSON：{text[:120]}")
+
+
+async def _call_chat_completion(
+    client: httpx.AsyncClient,
+    *,
+    base_url: str,
+    api_key: str,
+    model: str,
+    messages: list[dict[str, str]],
+    max_tokens: int = 450,
+    temperature: float = 0.2,
+    json_mode: bool = True,
+) -> str:
+    url = _endpoint_url(base_url)
+    headers = {"Content-Type": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+
+    payload: dict[str, Any] = {
+        "model": model,
+        "messages": messages,
+        "temperature": temperature,
+        "max_tokens": max_tokens,
+    }
+    if json_mode:
+        payload["response_format"] = {"type": "json_object"}
+
+    r = await client.post(url, headers=headers, json=payload, timeout=45.0)
+    # Some OpenAI-compatible gateways reject response_format; retry once without it
+    if r.status_code == 400 and json_mode:
+        payload.pop("response_format", None)
+        r = await client.post(url, headers=headers, json=payload, timeout=45.0)
+
+    if r.status_code != 200:
+        detail = r.text[:240].replace("\n", " ")
+        raise RuntimeError(f"LLM API HTTP {r.status_code}: {detail}")
+
+    data = r.json()
+    choices = data.get("choices") or []
+    if not choices:
+        raise RuntimeError("LLM API 返回缺少 choices 字段")
+    msg = choices[0].get("message") or {}
+    return str(msg.get("content") or "")
+
+
+async def test_llm_connection(cfg: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+    conf = cfg or get_llm_config()
+    base_url = (conf.get("api_base_url") or "").strip()
+    api_key = (conf.get("api_key") or "").strip()
+    model = (conf.get("model") or "").strip()
+    if not base_url or not model:
+        return {"ok": False, "error": "请先填写 API Base URL 和模型名称"}
+
+    t0 = time.perf_counter()
+    try:
+        async with httpx.AsyncClient(follow_redirects=True, timeout=25.0) as client:
+            reply = await _call_chat_completion(
+                client,
+                base_url=base_url,
+                api_key=api_key,
+                model=model,
+                messages=[
+                    {"role": "system", "content": "请回复简短 JSON：{\"status\":\"ok\"}"},
+                    {"role": "user", "content": "ping"},
+                ],
+                max_tokens=32,
+                temperature=0.0,
+                json_mode=False,
+            )
+        latency_ms = int((time.perf_counter() - t0) * 1000)
+        return {
+            "ok": True,
+            "latency_ms": latency_ms,
+            "model": model,
+            "endpoint": _endpoint_url(base_url),
+            "reply": reply.strip()[:120],
+        }
+    except Exception as exc:
+        latency_ms = int((time.perf_counter() - t0) * 1000)
+        return {
+            "ok": False,
+            "latency_ms": latency_ms,
+            "endpoint": _endpoint_url(base_url),
+            "error": str(exc),
+        }
+
+
+def _normalize_analysis(raw: dict[str, Any]) -> dict[str, Any]:
+    deal_type = str(raw.get("deal_type") or "").strip()
+    if deal_type not in DEAL_TYPES:
+        deal_type = ""
+    hardware = raw.get("hardware")
+    if isinstance(hardware, str):
+        hardware = [x.strip() for x in re.split(r"[,，、/]+", hardware) if x.strip()]
+    elif not isinstance(hardware, list):
+        hardware = []
+    hardware = [str(x).strip()[:24] for x in hardware if str(x).strip()][:5]
+
+    tags = raw.get("tags")
+    if isinstance(tags, str):
+        tags = [x.strip() for x in re.split(r"[,，、]+", tags) if x.strip()]
+    elif not isinstance(tags, list):
+        tags = []
+    tags = [str(x).strip()[:10] for x in tags if str(x).strip()][:4]
+
+    return {
+        "one_liner": str(raw.get("one_liner") or "").strip(),
+        "hardware": hardware,
+        "price_text": str(raw.get("price_text") or "").strip(),
+        "price_cny": raw.get("price_cny"),
+        "price_note": str(raw.get("price_note") or "").strip(),
+        "deal_type": deal_type,
+        "category": str(raw.get("category") or "").strip(),
+        "tags": tags,
+        "verdict": str(raw.get("verdict") or "").strip(),
+        "worth_stars": raw.get("worth_stars") or 3,
+        "junk_score": raw.get("junk_score") or 60,
+    }
+
+
+async def analyze_batch(
+    *,
+    limit: Optional[int] = None,
+    item_ids: Optional[list[int]] = None,
+    include_errors: bool = False,
+    force_run: bool = False,
+) -> dict[str, Any]:
+    """Enrich bodies if needed, then analyze items with configured LLM."""
+    conf = get_llm_config()
+    if not force_run and not conf.get("enabled"):
+        return {"ok": False, "skipped": True, "message": "LLM 自动分析未开启", "analyzed": 0, "failed": 0}
+    base_url = (conf.get("api_base_url") or "").strip()
+    api_key = (conf.get("api_key") or "").strip()
+    model = (conf.get("model") or "").strip()
+    if not base_url or not model:
+        return {"ok": False, "message": "请先在后台配置 API Base URL 与模型名称", "analyzed": 0, "failed": 0}
+    # Allow empty api_key only for local endpoints (Ollama / vLLM / localhost)
+    is_local = any(h in base_url for h in ("127.0.0.1", "localhost", "0.0.0.0"))
+    if not api_key and not is_local:
+        return {"ok": False, "message": "请先在后台配置 API Key", "analyzed": 0, "failed": 0}
+
+    if _llm_lock.locked():
+        return {"ok": False, "busy": True, "message": "已有 LLM 分析任务正在运行，请稍候", "analyzed": 0, "failed": 0}
+
+    async with _llm_lock:
+        batch_limit = limit or int(conf.get("batch_size") or 12)
+        concurrency = max(1, min(6, int(conf.get("concurrency") or 3)))
+        rows = get_items_pending_llm(limit=batch_limit, include_errors=include_errors, item_ids=item_ids)
+        if not rows:
+            return {"ok": True, "message": "当前没有待分析条目", "analyzed": 0, "failed": 0, "total": 0}
+
+        # Step 1: Ensure target rows have full bodies before calling LLM
+        need_body = [r for r in rows if not r.get("content_fetched")]
+        if need_body:
+            await enrich_missing_contents(item_rows=need_body)
+            # Reload enriched rows
+            rows = [get_item_by_id(r["id"]) or r for r in rows]
+
+        sem = asyncio.Semaphore(concurrency)
+        analyzed = 0
+        failed = 0
+        errors: list[str] = []
+        samples: list[dict[str, Any]] = []
+
+        async with httpx.AsyncClient(follow_redirects=True, timeout=50.0) as client:
+            async def _run_one(item: dict[str, Any]):
+                nonlocal analyzed, failed
+                async with sem:
+                    body = (item.get("content") or item.get("summary") or "").strip()[:2200]
+                    user_prompt = (
+                        f"来源：{item.get('source_name', '')} ({item.get('mall', '')})\n"
+                        f"标题：{item.get('title', '')}\n"
+                        f"初步识别价格：{item.get('price_text') or '无'}\n"
+                        f"回复数：{item.get('replies', 0)}\n"
+                        f"正文内容：\n{body or '（仅标题，无更多正文）'}"
+                    )
+                    try:
+                        raw_reply = await _call_chat_completion(
+                            client,
+                            base_url=base_url,
+                            api_key=api_key,
+                            model=model,
+                            messages=[
+                                {"role": "system", "content": SYSTEM_PROMPT},
+                                {"role": "user", "content": user_prompt},
+                            ],
+                            max_tokens=450,
+                            temperature=0.2,
+                            json_mode=True,
+                        )
+                        parsed = _normalize_analysis(_extract_json_object(raw_reply))
+                        save_item_llm_analysis(item["id"], parsed, model)
+                        analyzed += 1
+                        if len(samples) < 3:
+                            samples.append(
+                                {
+                                    "title": item.get("title", "")[:40],
+                                    "deal_type": parsed["deal_type"],
+                                    "hardware": parsed["hardware"],
+                                    "one_liner": parsed["one_liner"],
+                                }
+                            )
+                    except Exception as exc:
+                        failed += 1
+                        mark_item_llm_error(item["id"], str(exc))
+                        if len(errors) < 3:
+                            errors.append(str(exc)[:140])
+
+            await asyncio.gather(*(_run_one(r) for r in rows))
+
+        return {
+            "ok": analyzed > 0 or failed == 0,
+            "total": len(rows),
+            "analyzed": analyzed,
+            "failed": failed,
+            "model": model,
+            "samples": samples,
+            "errors": errors,
+        }
+
+
+def is_llm_running() -> bool:
+    return _llm_lock.locked()

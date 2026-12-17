@@ -1,0 +1,87 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>管理员登录 — 拾荒台 // BINLOG</title>
+  <meta name="robots" content="noindex,nofollow">
+  <script>
+    (function(){
+      var t = localStorage.getItem('binlog-theme');
+      if (t === 'dark' || (!t && window.matchMedia('(prefers-color-scheme: dark)').matches)) {
+        document.documentElement.dataset.theme = 'dark';
+      }
+    })();
+  </script>
+  <link rel="stylesheet" href="/static/style.css?v={{ asset_v }}">
+</head>
+<body class="admin-login-body">
+  <main class="login-card">
+    <div class="login-brand">
+      <span class="brand-mark" aria-hidden="true"></span>
+      <span class="brand-cn">拾荒台</span>
+      <span class="brand-en">ADMIN</span>
+    </div>
+    <p class="login-sub">此页面用于站长管理信源 Cookie、手动采集与系统配置，仅限管理员访问。</p>
+
+    <form id="loginForm">
+      <div class="cred-field">
+        <div class="cred-label-row">
+          <label for="pwInput">管理员密码</label>
+        </div>
+        <input
+          class="cred-input login-input"
+          id="pwInput"
+          type="password"
+          name="password"
+          autocomplete="current-password"
+          placeholder="请输入管理员密码"
+          required
+          autofocus
+        >
+      </div>
+      <div class="cred-feedback is-err" id="loginErr" hidden></div>
+      <div class="login-actions">
+        <button type="submit" class="btn btn-primary" id="loginBtn" style="width:100%;justify-content:center;height:36px">登录后台</button>
+      </div>
+    </form>
+
+    <div class="login-foot">
+      <span>初始密码见服务器 <code>data/admin_password.txt</code> 或环境变量 <code>BINLOG_ADMIN_PASSWORD</code></span>
+      <a href="/" class="expand-btn">返回前台 ↗</a>
+    </div>
+  </main>
+
+  <script>
+    document.getElementById('loginForm').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const btn = document.getElementById('loginBtn');
+      const err = document.getElementById('loginErr');
+      const pw = document.getElementById('pwInput').value;
+      btn.disabled = true;
+      btn.textContent = '验证中...';
+      err.hidden = true;
+      try {
+        const res = await fetch('/admin/login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ password: pw })
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          err.textContent = data.detail || '登录失败';
+          err.hidden = false;
+        } else {
+          window.location.href = '/admin';
+        }
+      } catch {
+        err.textContent = '网络异常，请重试';
+        err.hidden = false;
+      } finally {
+        btn.disabled = false;
+        btn.textContent = '登录后台';
+      }
+    });
+  </script>
+</body>
+</html>

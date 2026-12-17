@@ -1,0 +1,30 @@
+services:
+  binlog:
+    image: ghcr.io/zuoa/junk-collector:latest
+    # 如需在本地从源码构建，可注释掉上面的 image 并取消注释下面一行：
+    # build: .
+    container_name: binlog
+    restart: unless-stopped
+    ports:
+      - "${BINLOG_PORT:-8765}:8765"
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
+      # 强烈建议在 .env 中设置你自己的强密码（未设置时首次启动会自动生成到 ./data/admin_password.txt）
+      BINLOG_ADMIN_PASSWORD: ${BINLOG_ADMIN_PASSWORD:-}
+      # 后台自动增量采集间隔（分钟，最小 5）
+      BINLOG_REFRESH_MINUTES: ${BINLOG_REFRESH_MINUTES:-15}
+      BINLOG_DATA_DIR: /app/data
+    volumes:
+      # 持久化 SQLite 数据库、管理员配置、站点 Cookie 与 LLM 配置
+      - ./data:/app/data
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8765/healthz', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
