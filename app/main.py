@@ -10,7 +10,7 @@ from typing import Any, Optional
 import httpx
 from fastapi import Body, Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.middleware.gzip import GZipMiddleware
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
@@ -35,6 +35,7 @@ from app.config import (
     CREDENTIAL_SOURCES,
     DEVICE_TYPES,
     HTTP_HEADERS,
+    IS_POSTGRES,
     MANUAL_PORTALS,
     REFRESH_INTERVAL_MINUTES,
     SOURCE_MAP,
@@ -50,6 +51,8 @@ from app.db import (
     delete_item_comment,
     get_conn,
     get_credential,
+    get_embedding_config,
+    get_embedding_stats,
     get_item_by_id,
     get_llm_config,
     get_proxy_config,
@@ -61,8 +64,11 @@ from app.db import (
     list_credentials,
     list_item_comments,
     query_items,
+    refresh_price_snapshots,
+    reset_all_embeddings,
     reset_source_content_flag,
     save_credential,
+    save_embedding_config,
     save_llm_config,
     save_proxy_config,
 )
@@ -74,6 +80,14 @@ from app.llm import (
     is_llm_running,
     test_llm_connection,
 )
+from app.migrate_sqlite_to_pg import migrate_sqlite_to_postgres
+from app.rag import (
+    embed_pending_batch,
+    get_embed_progress,
+    is_embed_running,
+    stream_rag_answer,
+    test_embedding_connection,
+)
 
 # Simple in-memory response cache invalidated whenever data updates
 _cache_version = int(time.time())
@@ -82,7 +96,9 @@ _CACHE_TTL = 45.0
 _crawl_lock = asyncio.Lock()
 _bg_task: Optional[asyncio.Task] = None
 _llm_bg_task: Optional[asyncio.Task] = None
+_embed_bg_task: Optional[asyncio.Task] = None
 _llm_wake_event = asyncio.Event()
+_embed_wake_event = asyncio.Event()
 
 
 def _invalidate_cache() -> None:
@@ -166,18 +182,55 @@ async def _background_llm_loop() -> None:
             break
 
 
+async def _background_embed_loop() -> None:
+    """Continuously vectorize reviewed valid items whenever Embedding auto-indexing is enabled."""
+    await asyncio.sleep(10)
+    while True:
+        sleep_sec = 30.0
+        try:
+            ecfg = get_embedding_config()
+            if ecfg.get("enabled") and not is_embed_running():
+                est = get_embedding_stats()
+                if est["pending_embed_count"] > 0:
+                    res = await embed_pending_batch(force_run=False)
+                    if res.get("embedded", 0) > 0 and get_embedding_stats()["pending_embed_count"] > 0:
+                        sleep_sec = 3.0
+        except asyncio.CancelledError:
+            break
+        except Exception:
+            pass
+
+        _embed_wake_event.clear()
+        try:
+            await asyncio.wait_for(_embed_wake_event.wait(), timeout=sleep_sec)
+        except asyncio.TimeoutError:
+            pass
+        except asyncio.CancelledError:
+            break
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    global _bg_task, _llm_bg_task
+    global _bg_task, _llm_bg_task, _embed_bg_task
     init_db()
+    if IS_POSTGRES:
+        try:
+            migrate_sqlite_to_postgres(force=False)
+        except Exception:
+            pass
     backfill_missing_device_types()
+    try:
+        refresh_price_snapshots()
+    except Exception:
+        pass
     ensure_admin_config()
     _bg_task = asyncio.create_task(_background_refresh_loop())
     _llm_bg_task = asyncio.create_task(_background_llm_loop())
+    _embed_bg_task = asyncio.create_task(_background_embed_loop())
     try:
         yield
     finally:
-        for t in (_bg_task, _llm_bg_task):
+        for t in (_bg_task, _llm_bg_task, _embed_bg_task):
             if t:
                 t.cancel()
                 try:
@@ -208,7 +261,7 @@ app.mount("/static", CachedStaticFiles(directory=str(STATIC_DIR)), name="static"
 templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
 templates.env.filters["reltime"] = _format_rel_time
 
-ASSET_VERSION = "20261217t"
+ASSET_VERSION = "20261218a"
 VISITOR_COOKIE_NAME = "binlog_vid"
 _comment_rate: dict[str, list[float]] = defaultdict(list)
 
@@ -268,6 +321,8 @@ async def index(
     for it in data["items"]:
         it["goofish_query"] = resolve_goofish_query(it)
     stats = get_stats()
+    ecfg = get_embedding_config()
+    rag_visible = bool(ecfg.get("rag_enabled", True)) and (bool(ecfg.get("rag_public", True)) or is_admin_request(request))
 
     return templates.TemplateResponse(
         request=request,
@@ -288,6 +343,7 @@ async def index(
             "active_max_price": max_price,
             "active_worth_buy": worth_buy,
             "active_sort": sort,
+            "rag_visible": rag_visible,
             "refresh_minutes": REFRESH_INTERVAL_MINUTES,
         },
     )
@@ -490,6 +546,23 @@ async def api_stats():
     }
 
 
+@app.post("/api/rag/ask")
+async def api_rag_ask(request: Request, payload: dict[str, Any] = Body(...)):
+    """Streaming Hybrid RAG Q&A endpoint (SSE: meta -> delta* -> done)."""
+    question = str(payload.get("question") or "").strip()
+    ip_h = _client_ip_hash(request)
+    is_adm = is_admin_request(request)
+    return StreamingResponse(
+        stream_rag_answer(question, ip_hash=ip_h, is_admin=is_adm),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
 @app.get("/healthz")
 async def healthz():
     return {"status": "ok", "ts": int(time.time())}
@@ -634,6 +707,27 @@ async def api_admin_overview():
         "recent_errors": recent_llm_errors,
     }
 
+    emb_raw = get_embedding_config()
+    emb_key = emb_raw.get("api_key") or ""
+    emb_key_masked = f"{emb_key[:6]}...{emb_key[-4:]}" if len(emb_key) > 12 else ("***已保存***" if emb_key else "")
+    emb_stats = get_embedding_stats()
+    embedding_view = {
+        "enabled": bool(emb_raw.get("enabled")),
+        "api_base_url": emb_raw.get("api_base_url") or "",
+        "has_api_key": bool(emb_key),
+        "api_key_masked": emb_key_masked,
+        "model": emb_raw.get("model") or "text-embedding-3-small",
+        "batch_size": int(emb_raw.get("batch_size") or 24),
+        "rag_enabled": bool(emb_raw.get("rag_enabled", True)),
+        "rag_public": bool(emb_raw.get("rag_public", True)),
+        "rag_rate_per_min": int(emb_raw.get("rag_rate_per_min") or 4),
+        "rag_rate_per_day": int(emb_raw.get("rag_rate_per_day") or 30),
+        "updated_rel": _format_rel_time(emb_raw.get("updated_ts", 0)) if emb_raw.get("updated_ts") else "未配置",
+        "running": is_embed_running(),
+        "progress": get_embed_progress(),
+        **emb_stats,
+    }
+
     return JSONResponse(
         content={
             "total": stats["total"],
@@ -651,6 +745,7 @@ async def api_admin_overview():
             "crawling": _crawl_lock.locked(),
             "env_password_active": is_env_password_active(),
             "llm": llm_view,
+            "embedding": embedding_view,
             "proxy": {
                 "default_proxy": proxy_cfg.get("default_proxy", ""),
                 "updated_rel": _format_rel_time(proxy_cfg.get("updated_ts", 0)) if proxy_cfg.get("updated_ts") else "未配置",
@@ -760,6 +855,47 @@ async def api_admin_analyze_llm(payload: Optional[dict[str, Any]] = Body(default
     )
     _invalidate_cache()
     return res
+
+
+@app.put("/api/admin/embedding", dependencies=[Depends(require_admin)])
+async def api_admin_save_embedding(payload: dict[str, Any] = Body(...)):
+    saved = save_embedding_config(
+        enabled=payload.get("enabled"),
+        api_base_url=payload.get("api_base_url") if "api_base_url" in payload else None,
+        api_key=payload.get("api_key"),
+        clear_api_key=bool(payload.get("clear_api_key", False)),
+        model=payload.get("model"),
+        batch_size=payload.get("batch_size"),
+        rag_enabled=payload.get("rag_enabled"),
+        rag_public=payload.get("rag_public"),
+        rag_rate_per_min=payload.get("rag_rate_per_min"),
+        rag_rate_per_day=payload.get("rag_rate_per_day"),
+    )
+    if saved.get("enabled"):
+        _embed_wake_event.set()
+    return {"ok": True, "enabled": saved["enabled"], "model": saved["model"], "rag_enabled": saved["rag_enabled"]}
+
+
+@app.post("/api/admin/embedding/test", dependencies=[Depends(require_admin)])
+async def api_admin_test_embedding(payload: Optional[dict[str, Any]] = Body(default=None)):
+    if payload:
+        await api_admin_save_embedding(payload)
+    return await test_embedding_connection()
+
+
+@app.post("/api/admin/embedding/run", dependencies=[Depends(require_admin)])
+async def api_admin_run_embedding(payload: Optional[dict[str, Any]] = Body(default=None)):
+    body = payload or {}
+    limit = body.get("limit")
+    return await embed_pending_batch(limit=int(limit) if limit else None, force_run=True)
+
+
+@app.post("/api/admin/embedding/reset", dependencies=[Depends(require_admin)])
+async def api_admin_reset_embedding():
+    cleared = reset_all_embeddings()
+    if get_embedding_config().get("enabled"):
+        _embed_wake_event.set()
+    return {"ok": True, "cleared": cleared}
 
 
 @app.post("/api/admin/enrich", dependencies=[Depends(require_admin)])

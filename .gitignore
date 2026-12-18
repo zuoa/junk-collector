@@ -3,6 +3,7 @@ __pycache__/
 .venv/
 venv/
 data/
+pgdata/
 .env
 .DS_Store
 *.log

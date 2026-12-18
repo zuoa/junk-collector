@@ -42,6 +42,12 @@
       </div>
 
       <div class="actions">
+        {% if rag_visible %}
+        <button type="button" class="btn btn-ai-ask" id="btnAskAi" title="基于站内全量历史情报与价格走势提问">
+          <span aria-hidden="true">✦</span>
+          <span class="btn-label">AI 问行情</span>
+        </button>
+        {% endif %}
         <button type="button" class="btn btn-ghost" id="btnSaved" title="查看本地收藏夹">
           <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">
             <path d="M5 3.5h10a1 1 0 0 1 1 1v12.2l-6-3.4-6 3.4V4.5a1 1 0 0 1 1-1z"/>
@@ -291,6 +297,52 @@
     </div>
     <div class="drawer-body" id="drawerBody"></div>
   </aside>
+
+  {% if rag_visible %}
+  <!-- Corner Floating AI Q&A Trigger -->
+  <button type="button" class="fab-ask-ai" id="fabAskAi" title="AI 问行情（基于全量历史情报与价格趋势）" aria-label="打开 AI 行情问答">
+    <span class="fab-star" aria-hidden="true">✦</span>
+    <span>AI 问行情</span>
+  </button>
+
+  <!-- Hybrid RAG AI Q&A Slide-over Drawer -->
+  <div class="drawer-backdrop" id="ragBackdrop" hidden></div>
+  <aside class="drawer rag-drawer" id="ragDrawer" aria-hidden="true">
+    <div class="drawer-head">
+      <div>
+        <h2 style="margin:0;font-size:14.5px">✦ AI 垃圾佬行情问答</h2>
+        <div style="font-size:11px;color:var(--ink-muted);margin-top:2px">基于站内全量历史情报、价格走势与 RAG 检索</div>
+      </div>
+      <div style="display:flex;align-items:center;gap:6px">
+        <button type="button" class="expand-btn" id="btnRagClear">清空</button>
+        <button type="button" class="btn btn-icon" id="btnCloseRag" aria-label="关闭问答">✕</button>
+      </div>
+    </div>
+    <div class="rag-messages" id="ragMessages">
+      <div class="rag-welcome" id="ragWelcome">
+        <p class="rag-welcome-title">直接问我行情、走势或怎么捡垃圾：</p>
+        <div class="rag-starters" id="ragStarters">
+          <button type="button" class="rag-starter-chip" data-rag-q="最近的内存价格怎么样？趋势是上升还是下降？">最近的内存价格怎么样？趋势是上升还是下降？</button>
+          <button type="button" class="rag-starter-chip" data-rag-q="200元以内有哪些能刷飞牛或 OpenWrt 的小主机、矿渣？">200元以内有哪些能刷飞牛或 OpenWrt 的小主机/矿渣？</button>
+          <button type="button" class="rag-starter-chip" data-rag-q="最近固态硬盘 SSD 行情如何？有哪些值得入手的型号？">最近固态硬盘 SSD 行情如何？哪些型号值得买？</button>
+          <button type="button" class="rag-starter-chip" data-rag-q="最近有哪些性价比高的洋垃圾或老旗舰手机值得玩？">近期有哪些性价比高的洋垃圾或老旗舰手机？</button>
+        </div>
+      </div>
+    </div>
+    <form class="rag-input-bar" id="ragForm">
+      <input
+        type="text"
+        class="cred-input rag-input"
+        id="ragInput"
+        maxlength="200"
+        placeholder="问行情、走势或型号对比（如：最近内存价格怎么样？）"
+        autocomplete="off"
+        required
+      >
+      <button type="submit" class="btn btn-primary" id="btnRagSend">提问</button>
+    </form>
+  </aside>
+  {% endif %}
 
   <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
 

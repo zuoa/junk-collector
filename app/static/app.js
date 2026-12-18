@@ -686,6 +686,229 @@
     }
   });
 
+  // --- Hybrid RAG AI Q&A Drawer (SSE Streaming + Clickable [#ID] Citations) ---
+  const ragEls = {
+    btnAsk: $("#btnAskAi"),
+    fabAsk: $("#fabAskAi"),
+    drawer: $("#ragDrawer"),
+    backdrop: $("#ragBackdrop"),
+    btnClose: $("#btnCloseRag"),
+    btnClear: $("#btnRagClear"),
+    messages: $("#ragMessages"),
+    welcome: $("#ragWelcome"),
+    starters: $("#ragStarters"),
+    form: $("#ragForm"),
+    input: $("#ragInput"),
+    btnSend: $("#btnRagSend"),
+  };
+
+  let ragBusy = false;
+  let ragAbort = null;
+
+  function openRagDrawer() {
+    if (!ragEls.drawer) return;
+    closeDrawer();
+    ragEls.backdrop.hidden = false;
+    ragEls.drawer.setAttribute("aria-hidden", "false");
+    requestAnimationFrame(() => ragEls.drawer.classList.add("is-open"));
+    setTimeout(() => ragEls.input && ragEls.input.focus(), 120);
+  }
+
+  function closeRagDrawer() {
+    if (!ragEls.drawer) return;
+    ragEls.drawer.classList.remove("is-open");
+    ragEls.drawer.setAttribute("aria-hidden", "true");
+    ragEls.backdrop.hidden = true;
+  }
+
+  function renderRagMarkdown(rawText) {
+    // Safe HTML escape first, then lightweight markdown (**bold**, bullets, [#ID] clickable citation links)
+    let safe = escHtml(rawText || "");
+    safe = safe.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
+    safe = safe.replace(/\[#(\d+)\]/g, `<a class="rag-cite" href="/item/$1" target="_blank" rel="noopener noreferrer">#$1</a>`);
+    const lines = safe.split("\n");
+    const out = [];
+    let inUl = false;
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (/^[-*•]\s+/.test(trimmed)) {
+        if (!inUl) {
+          out.push("<ul>");
+          inUl = true;
+        }
+        out.push(`<li>${trimmed.replace(/^[-*•]\s+/, "")}</li>`);
+      } else {
+        if (inUl) {
+          out.push("</ul>");
+          inUl = false;
+        }
+        if (trimmed) out.push(`<p>${trimmed}</p>`);
+      }
+    }
+    if (inUl) out.push("</ul>");
+    return out.join("");
+  }
+
+  async function askRagQuestion(question) {
+    const q = (question || "").trim();
+    if (!q || ragBusy || !ragEls.messages) return;
+    if (ragEls.welcome) ragEls.welcome.hidden = true;
+
+    ragBusy = true;
+    ragEls.btnSend.disabled = true;
+    ragEls.btnSend.textContent = "分析中...";
+
+    const turnEl = document.createElement("div");
+    turnEl.className = "rag-turn";
+    turnEl.innerHTML = `
+      <div class="rag-user-bubble">${escHtml(q)}</div>
+      <div class="rag-ai-card">
+        <div class="rag-meta-line">正在检索站内全量历史情报与价格走势...</div>
+        <div class="rag-answer"><span style="color:var(--ink-muted)">思考中...</span></div>
+        <div class="rag-sources-slot"></div>
+      </div>`;
+    ragEls.messages.appendChild(turnEl);
+    ragEls.messages.scrollTop = ragEls.messages.scrollHeight;
+
+    const metaEl = $(".rag-meta-line", turnEl);
+    const ansEl = $(".rag-answer", turnEl);
+    const srcSlot = $(".rag-sources-slot", turnEl);
+
+    let accText = "";
+    if (ragAbort) ragAbort.abort();
+    ragAbort = new AbortController();
+
+    try {
+      const res = await fetch("/api/rag/ask", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ question: q }),
+        signal: ragAbort.signal,
+      });
+      if (!res.ok || !res.body) {
+        throw new Error(`HTTP ${res.status}`);
+      }
+
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder("utf-8");
+      let buf = "";
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buf += decoder.decode(value, { stream: true });
+        const frames = buf.split("\n\n");
+        buf = frames.pop() || "";
+
+        for (const frame of frames) {
+          let ev = "message";
+          let dataStr = "";
+          for (const line of frame.split("\n")) {
+            if (line.startsWith("event:")) ev = line.slice(6).trim();
+            else if (line.startsWith("data:")) dataStr += line.slice(5).trim();
+          }
+          if (!dataStr) continue;
+          let obj = null;
+          try {
+            obj = JSON.parse(dataStr);
+          } catch {
+            continue;
+          }
+
+          if (ev === "meta") {
+            const tr = obj.trend || {};
+            const trPart =
+              tr.total_priced > 0
+                ? `<span class="rag-trend-pill">${escHtml(tr.trend_label || `样本 ${tr.total_priced} 条 · 中位 ¥${tr.median_price}`)}</span>`
+                : "";
+            metaEl.innerHTML =
+              `<span>${escHtml(obj.retrieval_mode || "RAG 检索")}</span>` +
+              `<span>· 命中 ${(obj.sources || []).length} 条情报</span>` +
+              trPart;
+
+            const srcs = obj.sources || [];
+            if (srcs.length) {
+              srcSlot.innerHTML = `
+                <details class="rag-sources-box">
+                  <summary>查看引用的 ${srcs.length} 条站内情报原文</summary>
+                  <ul class="rag-sources-list">
+                    ${srcs
+                      .map(
+                        (s) => `
+                      <li>
+                        <a class="rag-cite" href="/item/${s.id}" target="_blank" rel="noopener noreferrer">#${s.id}</a>
+                        ${s.price_text ? `<strong style="color:var(--accent-copper);font-family:var(--font-mono);flex-shrink:0">${escHtml(s.price_text)}</strong>` : ""}
+                        <a href="/item/${s.id}" target="_blank" rel="noopener noreferrer" title="${escHtml(s.title)}">${escHtml(s.title)}</a>
+                        <span style="color:var(--ink-muted);flex-shrink:0">${escHtml(s.date)}</span>
+                      </li>`
+                      )
+                      .join("")}
+                  </ul>
+                </details>`;
+            }
+          } else if (ev === "delta") {
+            accText += obj.text || "";
+            ansEl.innerHTML = renderRagMarkdown(accText);
+            ragEls.messages.scrollTop = ragEls.messages.scrollHeight;
+          } else if (ev === "error") {
+            metaEl.textContent = "未能完成回答";
+            ansEl.innerHTML = `<p style="color:var(--accent-copper)">${escHtml(obj.error || "服务暂不可用")}</p>`;
+          } else if (ev === "done") {
+            if (!accText) {
+              ansEl.innerHTML = `<p style="color:var(--ink-muted)">暂未生成有效回答，请换个问法试试。</p>`;
+            }
+            if (obj.cached) {
+              metaEl.insertAdjacentHTML("beforeend", `<span>· 缓存秒出</span>`);
+            }
+          }
+        }
+      }
+    } catch (err) {
+      if (err.name !== "AbortError") {
+        metaEl.textContent = "连接中断";
+        ansEl.innerHTML = `<p style="color:var(--accent-copper)">问答请求失败，请稍后重试。</p>`;
+      }
+    } finally {
+      ragBusy = false;
+      ragEls.btnSend.disabled = false;
+      ragEls.btnSend.textContent = "提问";
+      ragEls.messages.scrollTop = ragEls.messages.scrollHeight;
+    }
+  }
+
+  if (ragEls.btnAsk) ragEls.btnAsk.addEventListener("click", openRagDrawer);
+  if (ragEls.fabAsk) ragEls.fabAsk.addEventListener("click", openRagDrawer);
+  if (ragEls.btnClose) ragEls.btnClose.addEventListener("click", closeRagDrawer);
+  if (ragEls.backdrop) ragEls.backdrop.addEventListener("click", closeRagDrawer);
+  if (ragEls.btnClear) {
+    ragEls.btnClear.addEventListener("click", () => {
+      if (ragAbort) ragAbort.abort();
+      $$(".rag-turn", ragEls.messages).forEach((el) => el.remove());
+      if (ragEls.welcome) ragEls.welcome.hidden = false;
+    });
+  }
+  if (ragEls.starters) {
+    ragEls.starters.addEventListener("click", (e) => {
+      const chip = e.target.closest("[data-rag-q]");
+      if (!chip) return;
+      askRagQuestion(chip.dataset.ragQ);
+    });
+  }
+  if (ragEls.form) {
+    ragEls.form.addEventListener("submit", (e) => {
+      e.preventDefault();
+      const q = ragEls.input.value.trim();
+      if (!q) return;
+      ragEls.input.value = "";
+      askRagQuestion(q);
+    });
+  }
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && ragEls.drawer && ragEls.drawer.classList.contains("is-open")) {
+      closeRagDrawer();
+    }
+  });
+
   // Initial sync
   updateSavedUI();
   updatePortals(state.q);

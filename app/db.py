@@ -1,12 +1,88 @@
 import hashlib
 import json
+import math
+import re
 import sqlite3
+import statistics
 import time
 from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 from urllib.parse import urlparse, urlunparse
 
-from app.config import DB_PATH
+from app.config import DATABASE_URL, DB_PATH, IS_POSTGRES
+
+_CN_TZ = timezone(timedelta(hours=8))
+_pg_pool = None
+_TWO_ARG_MAX_RE = re.compile(r"\bMAX\s*\(\s*([a-zA-Z_][a-zA-Z0-9_]*)\s*,", re.I)
+
+
+class _DualRow(dict):
+    """Dict row that also supports positional indexing (row[0]) like sqlite3.Row."""
+
+    def __getitem__(self, key: Any) -> Any:
+        if isinstance(key, int):
+            return list(self.values())[key]
+        return super().__getitem__(key)
+
+
+def _adapt_pg_sql(sql: str) -> str:
+    """Translate SQLite-style placeholders and 2-arg MAX(a,b) to PostgreSQL syntax."""
+    s = sql.replace("%", "%%").replace("?", "%s")
+    s = _TWO_ARG_MAX_RE.sub(r"GREATEST(\1,", s)
+    s = re.sub(r"\bLIKE\b", "ILIKE", s)
+    return s
+
+
+class _PGCursorWrapper:
+    def __init__(self, cur: Any):
+        self._cur = cur
+
+    @property
+    def rowcount(self) -> int:
+        return self._cur.rowcount
+
+    def fetchone(self) -> Optional[_DualRow]:
+        r = self._cur.fetchone()
+        return _DualRow(r) if r is not None else None
+
+    def fetchall(self) -> list[_DualRow]:
+        return [_DualRow(r) for r in self._cur.fetchall()]
+
+
+class _PGConnWrapper:
+    def __init__(self, conn: Any):
+        self._conn = conn
+
+    def execute(self, sql: str, params: Any = None, *, raw: bool = False) -> _PGCursorWrapper:
+        cur = self._conn.cursor()
+        q = sql if raw else _adapt_pg_sql(sql)
+        if params is None:
+            cur.execute(q)
+        else:
+            cur.execute(q, tuple(params) if isinstance(params, list) else params)
+        return _PGCursorWrapper(cur)
+
+    def commit(self) -> None:
+        self._conn.commit()
+
+    def rollback(self) -> None:
+        self._conn.rollback()
+
+
+def _get_pg_pool():
+    global _pg_pool
+    if _pg_pool is None:
+        from psycopg.rows import dict_row
+        from psycopg_pool import ConnectionPool
+
+        _pg_pool = ConnectionPool(
+            conninfo=DATABASE_URL,
+            min_size=1,
+            max_size=12,
+            kwargs={"row_factory": dict_row},
+        )
+    return _pg_pool
 
 
 def canonical_url(url: str) -> str:
@@ -29,19 +105,217 @@ def url_hash(url: str) -> str:
 
 @contextmanager
 def get_conn():
-    conn = sqlite3.connect(DB_PATH, timeout=15.0, check_same_thread=False)
-    conn.row_factory = sqlite3.Row
-    try:
-        yield conn
-        conn.commit()
-    except Exception:
-        conn.rollback()
-        raise
-    finally:
-        conn.close()
+    if IS_POSTGRES:
+        pool = _get_pg_pool()
+        with pool.connection() as raw_conn:
+            w = _PGConnWrapper(raw_conn)
+            try:
+                yield w
+                w.commit()
+            except Exception:
+                w.rollback()
+                raise
+    else:
+        conn = sqlite3.connect(DB_PATH, timeout=15.0, check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+        try:
+            yield conn
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+
+def _init_postgres_db() -> None:
+    with get_conn() as conn:
+        conn.execute("CREATE EXTENSION IF NOT EXISTS vector;", raw=True)
+        conn.execute("CREATE EXTENSION IF NOT EXISTS pg_trgm;", raw=True)
+
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS items (
+                id SERIAL PRIMARY KEY,
+                url_hash TEXT UNIQUE NOT NULL,
+                title TEXT NOT NULL,
+                url TEXT NOT NULL,
+                source_id TEXT NOT NULL,
+                source_name TEXT NOT NULL,
+                category TEXT NOT NULL,
+                price_text TEXT DEFAULT '',
+                price_cny DOUBLE PRECISION,
+                mall TEXT DEFAULT '',
+                summary TEXT DEFAULT '',
+                content TEXT DEFAULT '',
+                content_fetched INTEGER DEFAULT 0,
+                tags_json TEXT DEFAULT '[]',
+                image_url TEXT DEFAULT '',
+                images_json TEXT DEFAULT '[]',
+                device_type TEXT DEFAULT '',
+                author TEXT DEFAULT '',
+                replies INTEGER DEFAULT 0,
+                junk_score INTEGER DEFAULT 50,
+                published_ts BIGINT NOT NULL,
+                fetched_ts BIGINT NOT NULL,
+                llm_status TEXT DEFAULT 'pending',
+                llm_analyzed_ts BIGINT DEFAULT 0,
+                deal_type TEXT DEFAULT '',
+                hardware_json TEXT DEFAULT '[]',
+                ai_summary TEXT DEFAULT '',
+                ai_verdict TEXT DEFAULT '',
+                price_note TEXT DEFAULT '',
+                worth_stars INTEGER DEFAULT 0,
+                llm_model TEXT DEFAULT '',
+                llm_error TEXT DEFAULT '',
+                worth_up INTEGER DEFAULT 0,
+                worth_down INTEGER DEFAULT 0,
+                comment_count INTEGER DEFAULT 0,
+                product_name TEXT DEFAULT '',
+                is_valid INTEGER DEFAULT 1,
+                invalid_reason TEXT DEFAULT '',
+                price_level TEXT DEFAULT '',
+                market_ref TEXT DEFAULT '',
+                price_diff_pct INTEGER,
+                price_advice TEXT DEFAULT '',
+                benchmark_json TEXT DEFAULT '{}',
+                embedding vector,
+                embedding_dim INTEGER DEFAULT 0,
+                embedding_model TEXT DEFAULT '',
+                embedded_ts BIGINT DEFAULT 0
+            );
+            """,
+            raw=True,
+        )
+
+        # Forward-safe column checks for existing PG instances
+        pg_migrations = [
+            ("images_json", "TEXT DEFAULT '[]'"),
+            ("device_type", "TEXT DEFAULT ''"),
+            ("embedding", "vector"),
+            ("embedding_dim", "INTEGER DEFAULT 0"),
+            ("embedding_model", "TEXT DEFAULT ''"),
+            ("embedded_ts", "BIGINT DEFAULT 0"),
+        ]
+        for col_name, col_def in pg_migrations:
+            conn.execute(f"ALTER TABLE items ADD COLUMN IF NOT EXISTS {col_name} {col_def};", raw=True)
+
+        for idx_sql in (
+            "CREATE INDEX IF NOT EXISTS idx_items_pub ON items(published_ts DESC);",
+            "CREATE INDEX IF NOT EXISTS idx_items_cat_pub ON items(category, published_ts DESC);",
+            "CREATE INDEX IF NOT EXISTS idx_items_src_pub ON items(source_id, published_ts DESC);",
+            "CREATE INDEX IF NOT EXISTS idx_items_price ON items(price_cny);",
+            "CREATE INDEX IF NOT EXISTS idx_items_score ON items(junk_score DESC, published_ts DESC);",
+            "CREATE INDEX IF NOT EXISTS idx_items_llm_status ON items(llm_status, published_ts DESC);",
+            "CREATE INDEX IF NOT EXISTS idx_items_deal_type ON items(deal_type, published_ts DESC);",
+            "CREATE INDEX IF NOT EXISTS idx_items_device_type ON items(device_type, published_ts DESC);",
+            "CREATE INDEX IF NOT EXISTS idx_items_content_fetched ON items(content_fetched, published_ts DESC);",
+            "CREATE INDEX IF NOT EXISTS idx_items_valid_pub ON items(is_valid, published_ts DESC);",
+            "CREATE INDEX IF NOT EXISTS idx_items_price_level ON items(price_level, published_ts DESC);",
+            "CREATE INDEX IF NOT EXISTS idx_items_emb_dim ON items(embedding_dim, published_ts DESC);",
+            "CREATE INDEX IF NOT EXISTS idx_items_title_trgm ON items USING gin (title gin_trgm_ops);",
+            "CREATE INDEX IF NOT EXISTS idx_items_pname_trgm ON items USING gin (product_name gin_trgm_ops);",
+            "CREATE INDEX IF NOT EXISTS idx_items_aisum_trgm ON items USING gin (ai_summary gin_trgm_ops);",
+        ):
+            conn.execute(idx_sql, raw=True)
+
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS source_runs (
+                source_id TEXT PRIMARY KEY,
+                status TEXT NOT NULL,
+                http_code INTEGER DEFAULT 0,
+                latency_ms INTEGER DEFAULT 0,
+                fetched_count INTEGER DEFAULT 0,
+                saved_count INTEGER DEFAULT 0,
+                error_msg TEXT DEFAULT '',
+                last_run_ts BIGINT NOT NULL
+            );
+            """,
+            raw=True,
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS source_credentials (
+                source_id TEXT PRIMARY KEY,
+                cookie TEXT DEFAULT '',
+                user_agent TEXT DEFAULT '',
+                extra_json TEXT DEFAULT '{}',
+                updated_ts BIGINT NOT NULL
+            );
+            """,
+            raw=True,
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS app_settings (
+                key TEXT PRIMARY KEY,
+                value_json TEXT NOT NULL,
+                updated_ts BIGINT NOT NULL
+            );
+            """,
+            raw=True,
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS price_benchmarks (
+                query_key TEXT PRIMARY KEY,
+                query_display TEXT DEFAULT '',
+                data_json TEXT NOT NULL,
+                updated_ts BIGINT NOT NULL
+            );
+            """,
+            raw=True,
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS item_votes (
+                item_id INTEGER NOT NULL,
+                voter_key TEXT NOT NULL,
+                vote INTEGER NOT NULL CHECK(vote IN (1, -1)),
+                updated_ts BIGINT NOT NULL,
+                PRIMARY KEY (item_id, voter_key)
+            );
+            """,
+            raw=True,
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS item_comments (
+                id SERIAL PRIMARY KEY,
+                item_id INTEGER NOT NULL,
+                nickname TEXT NOT NULL,
+                stance TEXT DEFAULT '',
+                body TEXT NOT NULL,
+                ip_hash TEXT DEFAULT '',
+                created_ts BIGINT NOT NULL
+            );
+            """,
+            raw=True,
+        )
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_comments_item ON item_comments(item_id, created_ts DESC);", raw=True)
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS price_snapshots (
+                snap_date TEXT NOT NULL,
+                device_type TEXT NOT NULL,
+                sample_count INTEGER DEFAULT 0,
+                min_price DOUBLE PRECISION,
+                median_price DOUBLE PRECISION,
+                avg_price DOUBLE PRECISION,
+                max_price DOUBLE PRECISION,
+                updated_ts BIGINT NOT NULL,
+                PRIMARY KEY (snap_date, device_type)
+            );
+            """,
+            raw=True,
+        )
 
 
 def init_db() -> None:
+    if IS_POSTGRES:
+        _init_postgres_db()
+        return
     with get_conn() as conn:
         conn.execute("PRAGMA journal_mode=WAL;")
         conn.execute("PRAGMA synchronous=NORMAL;")
@@ -160,6 +434,10 @@ def init_db() -> None:
             ("benchmark_json", "TEXT DEFAULT '{}'"),
             ("images_json", "TEXT DEFAULT '[]'"),
             ("device_type", "TEXT DEFAULT ''"),
+            ("embedding_json", "TEXT DEFAULT ''"),
+            ("embedding_dim", "INTEGER DEFAULT 0"),
+            ("embedding_model", "TEXT DEFAULT ''"),
+            ("embedded_ts", "INTEGER DEFAULT 0"),
         ]
         for col_name, col_def in migrations:
             if col_name not in existing_cols:
@@ -212,6 +490,21 @@ def init_db() -> None:
             """
         )
         conn.execute("CREATE INDEX IF NOT EXISTS idx_comments_item ON item_comments(item_id, created_ts DESC);")
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS price_snapshots (
+                snap_date TEXT NOT NULL,
+                device_type TEXT NOT NULL,
+                sample_count INTEGER DEFAULT 0,
+                min_price REAL,
+                median_price REAL,
+                avg_price REAL,
+                max_price REAL,
+                updated_ts INTEGER NOT NULL,
+                PRIMARY KEY (snap_date, device_type)
+            );
+            """
+        )
 
 
 def _merge_images(existing_json: str, new_imgs: Optional[list[str]], fallback_url: str = "", limit: int = 12) -> list[str]:
@@ -301,60 +594,54 @@ def upsert_items(rows: list[dict[str, Any]]) -> int:
                     ),
                 )
             else:
-                cur = conn.execute(
-                    """
+                insert_sql = """
                     INSERT INTO items (
                         url_hash, title, url, source_id, source_name, category,
                         price_text, price_cny, mall, summary, content, content_fetched,
                         tags_json, image_url, images_json, device_type, author, replies, junk_score, published_ts, fetched_ts
                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        uh,
-                        item["title"].strip(),
-                        item["url"].strip(),
-                        item["source_id"],
-                        item["source_name"],
-                        item["category"],
-                        item.get("price_text") or "",
-                        item.get("price_cny"),
-                        item.get("mall") or "",
-                        (item.get("summary") or "")[:360],
-                        item_content,
-                        item_content_fetched,
-                        tags_json,
-                        primary_img,
-                        json.dumps(incoming_imgs, ensure_ascii=False),
-                        item_dtype,
-                        item.get("author") or "",
-                        int(item.get("replies") or 0),
-                        int(item.get("junk_score") or 50),
-                        pub_ts,
-                        now,
-                    ),
+                """
+                insert_params = (
+                    uh,
+                    item["title"].strip(),
+                    item["url"].strip(),
+                    item["source_id"],
+                    item["source_name"],
+                    item["category"],
+                    item.get("price_text") or "",
+                    item.get("price_cny"),
+                    item.get("mall") or "",
+                    (item.get("summary") or "")[:360],
+                    item_content,
+                    item_content_fetched,
+                    tags_json,
+                    primary_img,
+                    json.dumps(incoming_imgs, ensure_ascii=False),
+                    item_dtype,
+                    item.get("author") or "",
+                    int(item.get("replies") or 0),
+                    int(item.get("junk_score") or 50),
+                    pub_ts,
+                    now,
                 )
-                row_id = cur.lastrowid
-                conn.execute(
-                    "INSERT INTO items_fts(rowid, title, summary, tags_text, mall) VALUES (?, ?, ?, ?, ?)",
-                    (
-                        row_id,
-                        item["title"].strip(),
-                        (item.get("summary") or "")[:360],
-                        tags_text,
-                        item.get("mall") or "",
-                    ),
-                )
+                if IS_POSTGRES:
+                    conn.execute(insert_sql + " RETURNING id", insert_params).fetchone()
+                else:
+                    cur = conn.execute(insert_sql, insert_params)
+                    row_id = cur.lastrowid
+                    conn.execute(
+                        "INSERT INTO items_fts(rowid, title, summary, tags_text, mall) VALUES (?, ?, ?, ?, ?)",
+                        (
+                            row_id,
+                            item["title"].strip(),
+                            (item.get("summary") or "")[:360],
+                            tags_text,
+                            item.get("mall") or "",
+                        ),
+                    )
                 inserted += 1
 
-        # Keep DB lean: prune items older than 30 days beyond 2500 rows
-        conn.execute(
-            """
-            DELETE FROM items
-            WHERE id NOT IN (
-                SELECT id FROM items ORDER BY published_ts DESC LIMIT 2500
-            )
-            """
-        )
+        # Permanent history retention: NEVER prune or delete historical items!
     return inserted
 
 
@@ -707,14 +994,16 @@ def add_item_comment(
         exists = conn.execute("SELECT id FROM items WHERE id = ?", (item_id,)).fetchone()
         if not exists:
             raise LookupError("条目不存在")
-        cur = conn.execute(
-            """
+        cmt_sql = """
             INSERT INTO item_comments (item_id, nickname, stance, body, ip_hash, created_ts)
             VALUES (?, ?, ?, ?, ?, ?)
-            """,
-            (item_id, clean_nick, clean_stance, clean_body, ip_hash, now),
-        )
-        cid = cur.lastrowid
+        """
+        cmt_params = (item_id, clean_nick, clean_stance, clean_body, ip_hash, now)
+        if IS_POSTGRES:
+            cid = int(conn.execute(cmt_sql + " RETURNING id", cmt_params).fetchone()[0])
+        else:
+            cur = conn.execute(cmt_sql, cmt_params)
+            cid = cur.lastrowid
         cnt = conn.execute("SELECT COUNT(*) FROM item_comments WHERE item_id = ?", (item_id,)).fetchone()[0]
         conn.execute("UPDATE items SET comment_count = ? WHERE id = ?", (cnt, item_id))
 
@@ -1388,3 +1677,471 @@ def save_credential(
             (source_id, final_cookie, final_ua, json.dumps(final_extra, ensure_ascii=False), now),
         )
     return get_credential(source_id)
+
+
+# =============================================================================
+# Embedding Config, Vector Storage (pgvector / SQLite) & Price Trend Analytics
+# =============================================================================
+
+DEFAULT_EMBEDDING_CONFIG: dict[str, Any] = {
+    "enabled": False,
+    "api_base_url": "",
+    "api_key": "",
+    "model": "text-embedding-3-small",
+    "batch_size": 24,
+    "rag_enabled": True,
+    "rag_public": True,
+    "rag_rate_per_min": 4,
+    "rag_rate_per_day": 30,
+}
+
+
+def get_embedding_config() -> dict[str, Any]:
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT value_json, updated_ts FROM app_settings WHERE key = 'embedding_config'"
+        ).fetchone()
+    cfg = dict(DEFAULT_EMBEDDING_CONFIG)
+    updated_ts = 0
+    if row:
+        try:
+            saved = json.loads(row["value_json"] or "{}")
+            if isinstance(saved, dict):
+                cfg.update(saved)
+            updated_ts = row["updated_ts"] or 0
+        except Exception:
+            pass
+    cfg["updated_ts"] = updated_ts
+    return cfg
+
+
+def save_embedding_config(
+    *,
+    enabled: Optional[bool] = None,
+    api_base_url: Optional[str] = None,
+    api_key: Optional[str] = None,
+    clear_api_key: bool = False,
+    model: Optional[str] = None,
+    batch_size: Optional[int] = None,
+    rag_enabled: Optional[bool] = None,
+    rag_public: Optional[bool] = None,
+    rag_rate_per_min: Optional[int] = None,
+    rag_rate_per_day: Optional[int] = None,
+) -> dict[str, Any]:
+    cfg = get_embedding_config()
+    cfg.pop("updated_ts", None)
+    if enabled is not None:
+        cfg["enabled"] = bool(enabled)
+    if api_base_url is not None:
+        cfg["api_base_url"] = api_base_url.strip().rstrip("/")
+    if clear_api_key:
+        cfg["api_key"] = ""
+    elif api_key is not None and api_key.strip():
+        cfg["api_key"] = api_key.strip()
+    if model is not None and model.strip():
+        cfg["model"] = model.strip()
+    if batch_size is not None:
+        cfg["batch_size"] = max(1, min(64, int(batch_size)))
+    if rag_enabled is not None:
+        cfg["rag_enabled"] = bool(rag_enabled)
+    if rag_public is not None:
+        cfg["rag_public"] = bool(rag_public)
+    if rag_rate_per_min is not None:
+        cfg["rag_rate_per_min"] = max(1, min(60, int(rag_rate_per_min)))
+    if rag_rate_per_day is not None:
+        cfg["rag_rate_per_day"] = max(1, min(500, int(rag_rate_per_day)))
+
+    now = int(time.time())
+    with get_conn() as conn:
+        conn.execute(
+            """
+            INSERT INTO app_settings (key, value_json, updated_ts)
+            VALUES ('embedding_config', ?, ?)
+            ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_ts = excluded.updated_ts
+            """,
+            (json.dumps(cfg, ensure_ascii=False), now),
+        )
+    return get_embedding_config()
+
+
+def _format_vec_literal(vec: list[float]) -> str:
+    return "[" + ",".join(f"{float(x):.6f}" for x in vec) + "]"
+
+
+def get_items_pending_embedding(limit: int = 24) -> list[dict[str, Any]]:
+    """Fetch valid items that have not been embedded yet (prefer AI-reviewed items first)."""
+    with get_conn() as conn:
+        rows = conn.execute(
+            """
+            SELECT id, title, source_name, category, COALESCE(device_type, '') AS device_type,
+                   product_name, deal_type, price_text, price_cny, price_note,
+                   hardware_json, tags_json, ai_summary, ai_verdict, summary, content, published_ts
+            FROM items
+            WHERE COALESCE(is_valid, 1) = 1
+              AND COALESCE(embedding_dim, 0) = 0
+              AND (llm_status = 'done' OR LENGTH(COALESCE(content, '')) > 30)
+            ORDER BY CASE WHEN llm_status = 'done' THEN 0 ELSE 1 END, published_ts DESC
+            LIMIT ?
+            """,
+            (limit,),
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def save_item_embedding(item_id: int, vec: list[float], model_name: str) -> None:
+    if not vec:
+        return
+    dim = len(vec)
+    now = int(time.time())
+    with get_conn() as conn:
+        if IS_POSTGRES:
+            lit = _format_vec_literal(vec)
+            conn.execute(
+                """
+                UPDATE items
+                SET embedding = %s::vector,
+                    embedding_dim = %s,
+                    embedding_model = %s,
+                    embedded_ts = %s
+                WHERE id = %s
+                """,
+                (lit, dim, model_name[:80], now, item_id),
+                raw=True,
+            )
+        else:
+            conn.execute(
+                """
+                UPDATE items
+                SET embedding_json = ?,
+                    embedding_dim = ?,
+                    embedding_model = ?,
+                    embedded_ts = ?
+                WHERE id = ?
+                """,
+                (json.dumps([round(float(x), 6) for x in vec]), dim, model_name[:80], now, item_id),
+            )
+
+
+def reset_all_embeddings() -> int:
+    with get_conn() as conn:
+        if IS_POSTGRES:
+            cur = conn.execute(
+                "UPDATE items SET embedding = NULL, embedding_dim = 0, embedding_model = '', embedded_ts = 0 WHERE embedding_dim > 0",
+                raw=True,
+            )
+        else:
+            cur = conn.execute(
+                "UPDATE items SET embedding_json = '', embedding_dim = 0, embedding_model = '', embedded_ts = 0 WHERE embedding_dim > 0"
+            )
+        return cur.rowcount
+
+
+def get_embedding_stats() -> dict[str, Any]:
+    with get_conn() as conn:
+        embedded = conn.execute(
+            "SELECT COUNT(*) FROM items WHERE COALESCE(is_valid, 1) = 1 AND COALESCE(embedding_dim, 0) > 0"
+        ).fetchone()[0]
+        pending = conn.execute(
+            "SELECT COUNT(*) FROM items WHERE COALESCE(is_valid, 1) = 1 AND COALESCE(embedding_dim, 0) = 0 AND (llm_status = 'done' OR LENGTH(COALESCE(content, '')) > 30)"
+        ).fetchone()[0]
+        dim_row = conn.execute(
+            "SELECT embedding_dim, embedding_model FROM items WHERE COALESCE(embedding_dim, 0) > 0 ORDER BY embedded_ts DESC LIMIT 1"
+        ).fetchone()
+    return {
+        "db_backend": "PostgreSQL (pgvector)" if IS_POSTGRES else "SQLite",
+        "embedded_count": int(embedded or 0),
+        "pending_embed_count": int(pending or 0),
+        "active_dim": int(dim_row["embedding_dim"]) if dim_row else 0,
+        "active_model": (dim_row["embedding_model"] or "") if dim_row else "",
+    }
+
+
+def _cosine_sim(a: list[float], b: list[float]) -> float:
+    if not a or not b or len(a) != len(b):
+        return 0.0
+    dot = sum(x * y for x, y in zip(a, b))
+    na = math.sqrt(sum(x * x for x in a))
+    nb = math.sqrt(sum(y * y for y in b))
+    return (dot / (na * nb)) if (na > 0 and nb > 0) else 0.0
+
+
+def vector_search_items(
+    query_vec: list[float],
+    *,
+    device_types: Optional[list[str]] = None,
+    max_price: Optional[float] = None,
+    days_back: Optional[int] = None,
+    limit: int = 20,
+) -> list[dict[str, Any]]:
+    """Semantic vector search via native pgvector (<=>) on PostgreSQL, or cosine fallback on SQLite."""
+    if not query_vec:
+        return []
+    dim = len(query_vec)
+    where = ["COALESCE(is_valid, 1) = 1", "embedding_dim = ?"]
+    params: list[Any] = [dim]
+
+    if device_types:
+        ph = ",".join("?" for _ in device_types)
+        where.append(f"device_type IN ({ph})")
+        params.extend(device_types)
+    if max_price is not None and max_price > 0:
+        where.append("price_cny IS NOT NULL AND price_cny <= ?")
+        params.append(float(max_price))
+    if days_back is not None and days_back > 0:
+        since_ts = int(time.time()) - int(days_back) * 86400
+        where.append("published_ts >= ?")
+        params.append(since_ts)
+
+    if IS_POSTGRES:
+        lit = _format_vec_literal(query_vec)
+        where_pg = _adapt_pg_sql(" AND ".join(where))
+        sql = f"""
+            SELECT id, title, url, source_name, category, COALESCE(device_type, '') AS device_type,
+                   product_name, deal_type, price_text, price_cny, price_note, price_level, market_ref,
+                   hardware_json, ai_summary, ai_verdict, worth_stars, summary,
+                   LEFT(COALESCE(content, ''), 900) AS content_excerpt,
+                   published_ts,
+                   (1.0 - (embedding <=> %s::vector)) AS vec_sim
+            FROM items
+            WHERE embedding IS NOT NULL AND {where_pg}
+            ORDER BY embedding <=> %s::vector ASC
+            LIMIT %s
+        """
+        with get_conn() as conn:
+            rows = conn.execute(sql, [lit, *params, lit, limit], raw=True).fetchall()
+        out = []
+        for r in rows:
+            d = _format_row(r, include_content=True)
+            d["vec_sim"] = round(float(d.get("vec_sim") or 0.0), 4)
+            out.append(d)
+        return out
+
+    # SQLite fallback: compute cosine similarity in Python over recent embedded rows
+    sql = f"""
+        SELECT id, title, url, source_name, category, COALESCE(device_type, '') AS device_type,
+               product_name, deal_type, price_text, price_cny, price_note, price_level, market_ref,
+               hardware_json, ai_summary, ai_verdict, worth_stars, summary,
+               SUBSTR(COALESCE(content, ''), 1, 900) AS content_excerpt,
+               published_ts, embedding_json
+        FROM items
+        WHERE COALESCE(embedding_json, '') != '' AND {' AND '.join(where)}
+        ORDER BY published_ts DESC
+        LIMIT 800
+    """
+    with get_conn() as conn:
+        rows = conn.execute(sql, params).fetchall()
+    scored = []
+    for r in rows:
+        d = _format_row(r, include_content=True)
+        raw_ej = d.pop("embedding_json", "")
+        try:
+            vec = json.loads(raw_ej)
+        except Exception:
+            continue
+        sim = _cosine_sim(query_vec, vec)
+        d["vec_sim"] = round(sim, 4)
+        scored.append(d)
+    scored.sort(key=lambda x: x["vec_sim"], reverse=True)
+    return scored[:limit]
+
+
+def keyword_search_items(
+    keywords: Optional[list[str]] = None,
+    *,
+    device_types: Optional[list[str]] = None,
+    max_price: Optional[float] = None,
+    days_back: Optional[int] = None,
+    limit: int = 24,
+) -> list[dict[str, Any]]:
+    """Structured SQL + pg_trgm/LIKE keyword retrieval for Hybrid RAG."""
+    where = ["COALESCE(is_valid, 1) = 1"]
+    params: list[Any] = []
+
+    if device_types:
+        ph = ",".join("?" for _ in device_types)
+        where.append(f"device_type IN ({ph})")
+        params.extend(device_types)
+    if max_price is not None and max_price > 0:
+        where.append("price_cny IS NOT NULL AND price_cny <= ?")
+        params.append(float(max_price))
+    if days_back is not None and days_back > 0:
+        since_ts = int(time.time()) - int(days_back) * 86400
+        where.append("published_ts >= ?")
+        params.append(since_ts)
+
+    clean_kws = [k.strip() for k in (keywords or []) if k and len(k.strip()) >= 1][:6]
+    if clean_kws:
+        or_clauses = []
+        for kw in clean_kws:
+            like = f"%{kw}%"
+            or_clauses.append(
+                "(title LIKE ? OR product_name LIKE ? OR hardware_json LIKE ? OR ai_summary LIKE ? OR summary LIKE ? OR device_type LIKE ?)"
+            )
+            params.extend([like] * 6)
+        where.append("(" + " OR ".join(or_clauses) + ")")
+
+    excerpt_expr = "LEFT(COALESCE(content, ''), 900)" if IS_POSTGRES else "SUBSTR(COALESCE(content, ''), 1, 900)"
+    sql = f"""
+        SELECT id, title, url, source_name, category, COALESCE(device_type, '') AS device_type,
+               product_name, deal_type, price_text, price_cny, price_note, price_level, market_ref,
+               hardware_json, ai_summary, ai_verdict, worth_stars, summary,
+               {excerpt_expr} AS content_excerpt,
+               published_ts
+        FROM items
+        WHERE {' AND '.join(where)}
+        ORDER BY CASE WHEN llm_status = 'done' THEN 0 ELSE 1 END, published_ts DESC
+        LIMIT ?
+    """
+    with get_conn() as conn:
+        rows = conn.execute(sql, [*params, limit]).fetchall()
+    return [_format_row(r, include_content=True) for r in rows]
+
+
+def refresh_price_snapshots() -> int:
+    """Aggregate daily price snapshots per device_type into price_snapshots for fast long-term trend curves."""
+    now = int(time.time())
+    with get_conn() as conn:
+        rows = conn.execute(
+            """
+            SELECT device_type, price_cny, published_ts
+            FROM items
+            WHERE COALESCE(is_valid, 1) = 1
+              AND COALESCE(device_type, '') != ''
+              AND price_cny IS NOT NULL AND price_cny > 0
+            """
+        ).fetchall()
+
+        buckets: dict[tuple[str, str], list[float]] = {}
+        for r in rows:
+            day = datetime.fromtimestamp(int(r["published_ts"]), tz=_CN_TZ).strftime("%Y-%m-%d")
+            key = (day, str(r["device_type"]))
+            buckets.setdefault(key, []).append(float(r["price_cny"]))
+
+        for (day, dtype), prices in buckets.items():
+            prices.sort()
+            cnt = len(prices)
+            med = round(statistics.median(prices), 2)
+            avg = round(sum(prices) / cnt, 2)
+            conn.execute(
+                """
+                INSERT INTO price_snapshots (snap_date, device_type, sample_count, min_price, median_price, avg_price, max_price, updated_ts)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(snap_date, device_type) DO UPDATE SET
+                    sample_count = excluded.sample_count,
+                    min_price = excluded.min_price,
+                    median_price = excluded.median_price,
+                    avg_price = excluded.avg_price,
+                    max_price = excluded.max_price,
+                    updated_ts = excluded.updated_ts
+                """,
+                (day, dtype, cnt, round(prices[0], 2), med, avg, round(prices[-1], 2), now),
+            )
+    return len(buckets)
+
+
+def get_price_trend_stats(
+    *,
+    device_types: Optional[list[str]] = None,
+    keywords: Optional[list[str]] = None,
+    days_back: int = 90,
+) -> dict[str, Any]:
+    """Compute real historical price distribution and recent vs earlier trend direction."""
+    now = int(time.time())
+    since_ts = now - max(7, days_back) * 86400
+    where = ["COALESCE(is_valid, 1) = 1", "price_cny IS NOT NULL", "price_cny > 0", "published_ts >= ?"]
+    params: list[Any] = [since_ts]
+
+    if device_types:
+        ph = ",".join("?" for _ in device_types)
+        where.append(f"device_type IN ({ph})")
+        params.extend(device_types)
+    clean_kws = [k.strip() for k in (keywords or []) if k and len(k.strip()) >= 1][:5]
+    if clean_kws:
+        or_clauses = []
+        for kw in clean_kws:
+            like = f"%{kw}%"
+            or_clauses.append("(title LIKE ? OR product_name LIKE ? OR hardware_json LIKE ? OR ai_summary LIKE ?)")
+            params.extend([like] * 4)
+        where.append("(" + " OR ".join(or_clauses) + ")")
+
+    with get_conn() as conn:
+        rows = conn.execute(
+            f"""
+            SELECT price_cny, published_ts
+            FROM items
+            WHERE {' AND '.join(where)}
+            ORDER BY published_ts DESC
+            LIMIT 1000
+            """,
+            params,
+        ).fetchall()
+
+    if not rows:
+        return {"total_priced": 0, "span_days": 0, "trend_label": "暂无足够带价样本", "buckets": []}
+
+    prices_all = sorted(float(r["price_cny"]) for r in rows)
+    ts_list = [int(r["published_ts"]) for r in rows]
+    span_days = max(1, round((max(ts_list) - min(ts_list)) / 86400.0, 1))
+
+    # Group into daily/weekly buckets
+    by_day: dict[str, list[float]] = {}
+    recent_7d: list[float] = []
+    prev_8_30d: list[float] = []
+    earlier_31_90d: list[float] = []
+    for r in rows:
+        p = float(r["price_cny"])
+        ts = int(r["published_ts"])
+        age_d = (now - ts) / 86400.0
+        day = datetime.fromtimestamp(ts, tz=_CN_TZ).strftime("%Y-%m-%d")
+        by_day.setdefault(day, []).append(p)
+        if age_d <= 7:
+            recent_7d.append(p)
+        elif age_d <= 30:
+            prev_8_30d.append(p)
+        else:
+            earlier_31_90d.append(p)
+
+    # Compare recent vs earlier median when both windows have >= 3 samples
+    trend_label = "历史时间跨度较短，以近期行情水平为主"
+    diff_pct = None
+    compare_base = prev_8_30d if len(prev_8_30d) >= 3 else (earlier_31_90d if len(earlier_31_90d) >= 3 else [])
+    if len(recent_7d) >= 3 and len(compare_base) >= 3:
+        m_now = statistics.median(recent_7d)
+        m_prev = statistics.median(compare_base)
+        if m_prev > 0:
+            diff_pct = round((m_now - m_prev) * 100.0 / m_prev, 1)
+            if diff_pct >= 8:
+                trend_label = f"近期呈上涨趋势（近7天中位价较前期 +{diff_pct}%）"
+            elif diff_pct <= -8:
+                trend_label = f"近期呈下降趋势（近7天中位价较前期 {diff_pct}%）"
+            else:
+                trend_label = f"近期价格基本平稳（波动 {diff_pct:+.1f}%）"
+
+    day_series = []
+    for day in sorted(by_day.keys())[-14:]:
+        vals = sorted(by_day[day])
+        day_series.append(
+            {
+                "date": day,
+                "count": len(vals),
+                "min": round(vals[0], 1),
+                "median": round(statistics.median(vals), 1),
+                "max": round(vals[-1], 1),
+            }
+        )
+
+    return {
+        "total_priced": len(prices_all),
+        "span_days": span_days,
+        "min_price": round(prices_all[0], 1),
+        "median_price": round(statistics.median(prices_all), 1),
+        "avg_price": round(sum(prices_all) / len(prices_all), 1),
+        "max_price": round(prices_all[-1], 1),
+        "recent_7d_count": len(recent_7d),
+        "recent_7d_median": round(statistics.median(recent_7d), 1) if recent_7d else None,
+        "prev_30d_count": len(prev_8_30d),
+        "prev_30d_median": round(statistics.median(prev_8_30d), 1) if prev_8_30d else None,
+        "diff_pct": diff_pct,
+        "trend_label": trend_label,
+        "daily_series": day_series,
+    }

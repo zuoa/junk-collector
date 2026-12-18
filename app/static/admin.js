@@ -20,6 +20,24 @@
     btnEnrichBody: $("#btnEnrichBody"),
     btnLlmClearKey: $("#btnLlmClearKey"),
     llmFeedback: $("#llmFeedback"),
+    embStatsLine: $("#embStatsLine"),
+    embLiveBanner: $("#embLiveBanner"),
+    embForm: $("#embForm"),
+    embBaseUrl: $("#embBaseUrl"),
+    embApiKey: $("#embApiKey"),
+    embKeyStatus: $("#embKeyStatus"),
+    embModel: $("#embModel"),
+    embDimInfo: $("#embDimInfo"),
+    embEnabled: $("#embEnabled"),
+    ragEnabled: $("#ragEnabled"),
+    ragPublic: $("#ragPublic"),
+    ragRateMin: $("#ragRateMin"),
+    ragRateDay: $("#ragRateDay"),
+    btnEmbSaveTest: $("#btnEmbSaveTest"),
+    btnEmbRun: $("#btnEmbRun"),
+    btnEmbReset: $("#btnEmbReset"),
+    btnEmbClearKey: $("#btnEmbClearKey"),
+    embFeedback: $("#embFeedback"),
     proxyForm: $("#proxyForm"),
     defaultProxyInput: $("#defaultProxyInput"),
     proxyUpdatedRel: $("#proxyUpdatedRel"),
@@ -259,6 +277,54 @@
     }
   }
 
+  function renderEmbeddingPanel(data) {
+    const emb = data.embedding || {};
+    if (!els.embForm) return;
+    const prog = emb.progress || {};
+    els.embStatsLine.innerHTML =
+      `引擎：<strong>${escHtml(emb.db_backend || "SQLite")}</strong> · ` +
+      `已向量化 <strong>${emb.embedded_count || 0}</strong> 条 · ` +
+      `待向量化 <strong>${emb.pending_embed_count || 0}</strong> 条` +
+      (emb.active_dim ? ` · 维度 <strong>${emb.active_dim}</strong>` : "");
+
+    if (emb.running || prog.running) {
+      els.embLiveBanner.className = "cred-feedback is-ok";
+      els.embLiveBanner.innerHTML = `<strong>● 正在后台向量化</strong> · 本批进度 ${prog.done_in_batch || 0}/${prog.batch_total || 0}`;
+    } else if (prog.last_error) {
+      els.embLiveBanner.className = "cred-feedback is-err";
+      els.embLiveBanner.innerHTML = `<strong>⚠ 最近向量化异常</strong>：${escHtml(prog.last_error)}`;
+    } else if (emb.enabled) {
+      els.embLiveBanner.className = "cred-feedback is-ok";
+      els.embLiveBanner.innerHTML =
+        `<strong>● 自动向量化已开启</strong>（RAG 将采用 pgvector 向量 + 关键词混合召回）` +
+        (prog.last_summary ? ` · ${escHtml(prog.last_summary)}` : "");
+    } else {
+      els.embLiveBanner.className = "cred-feedback";
+      els.embLiveBanner.innerHTML =
+        `<strong>○ 向量化未开启</strong>（当前 AI 问答使用结构化品类 + 关键词 + 历史价格统计；填好下方 Embedding 接口并开启即可启用语义向量混合检索）`;
+    }
+
+    const activeEl = document.activeElement;
+    if (!activeEl || !els.embForm.contains(activeEl)) {
+      els.embBaseUrl.value = emb.api_base_url || "";
+      els.embModel.value = emb.model || "text-embedding-3-small";
+      els.embEnabled.checked = Boolean(emb.enabled);
+      els.ragEnabled.checked = emb.rag_enabled !== false;
+      els.ragPublic.checked = emb.rag_public !== false;
+      els.ragRateMin.value = String(emb.rag_rate_per_min || 4);
+      els.ragRateDay.value = String(emb.rag_rate_per_day || 30);
+      els.embApiKey.value = "";
+    }
+    els.embDimInfo.textContent = emb.active_dim ? `当前库内向量维度: ${emb.active_dim}` : "自动适配任意维度";
+    if (emb.has_api_key) {
+      els.embKeyStatus.textContent = `已存独立 Key (${emb.api_key_masked})`;
+      els.btnEmbClearKey.hidden = false;
+    } else {
+      els.embKeyStatus.textContent = "默认复用上方 LLM Key";
+      els.btnEmbClearKey.hidden = true;
+    }
+  }
+
   async function loadOverview() {
     try {
       const res = await apiFetch("/api/admin/overview");
@@ -266,6 +332,7 @@
       const okCount = data.sources.filter((s) => s.status === "ok").length;
       els.adminSummary.textContent = `${okCount}/${data.sources.length} 源在线 · 已公开 ${data.total} 条 · 待审 ${data.ai_pending} 条`;
       renderLlmPanel(data);
+      renderEmbeddingPanel(data);
       const px = data.proxy || {};
       if (document.activeElement !== els.defaultProxyInput) {
         els.defaultProxyInput.value = px.default_proxy || "";
@@ -708,6 +775,134 @@
       } finally {
         btn.disabled = false;
       }
+    });
+  }
+
+  // --- Embedding & RAG Settings Handlers ---
+  if (els.embForm) {
+    els.embForm.addEventListener("click", (e) => {
+      const preset = e.target.closest("[data-emb-preset]");
+      if (preset) {
+        const [base, model] = preset.dataset.embPreset.split("|");
+        els.embBaseUrl.value = base;
+        els.embModel.value = model;
+        showToast(`已填入 ${preset.textContent} 预设`);
+      }
+    });
+
+    function collectEmbPayload() {
+      return {
+        api_base_url: els.embBaseUrl.value.trim(),
+        api_key: els.embApiKey.value.trim(),
+        model: els.embModel.value.trim(),
+        enabled: els.embEnabled.checked,
+        rag_enabled: els.ragEnabled.checked,
+        rag_public: els.ragPublic.checked,
+        rag_rate_per_min: Number(els.ragRateMin.value) || 4,
+        rag_rate_per_day: Number(els.ragRateDay.value) || 30,
+      };
+    }
+
+    async function saveRagTogglesOnly() {
+      const res = await apiFetch("/api/admin/embedding", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          rag_enabled: els.ragEnabled.checked,
+          rag_public: els.ragPublic.checked,
+          rag_rate_per_min: Number(els.ragRateMin.value) || 4,
+          rag_rate_per_day: Number(els.ragRateDay.value) || 30,
+        }),
+      });
+      if (res.ok) {
+        showToast("已保存 AI 行情问答访问策略");
+        await loadOverview();
+      }
+    }
+    els.ragEnabled.addEventListener("change", saveRagTogglesOnly);
+    els.ragPublic.addEventListener("change", saveRagTogglesOnly);
+
+    els.embForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      els.btnEmbSaveTest.disabled = true;
+      els.btnEmbSaveTest.textContent = "测试向量接口中...";
+      els.embFeedback.hidden = true;
+      try {
+        const res = await apiFetch("/api/admin/embedding/test", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(collectEmbPayload()),
+        });
+        const data = await res.json();
+        els.embFeedback.hidden = false;
+        if (data.ok) {
+          els.embFeedback.className = "cred-feedback is-ok";
+          els.embFeedback.textContent = data.message || `连通成功（维度 ${data.dimension}）`;
+          showToast("Embedding 向量接口测试通过");
+        } else {
+          els.embFeedback.className = "cred-feedback is-err";
+          els.embFeedback.textContent = `配置已保存，但向量接口测试失败：${data.error || "请检查地址与模型名"}`;
+        }
+        await loadOverview();
+      } catch {
+        els.embFeedback.hidden = false;
+        els.embFeedback.className = "cred-feedback is-err";
+        els.embFeedback.textContent = "测试请求异常";
+      } finally {
+        els.btnEmbSaveTest.disabled = false;
+        els.btnEmbSaveTest.textContent = "保存并测试向量接口";
+      }
+    });
+
+    els.btnEmbRun.addEventListener("click", async () => {
+      await apiFetch("/api/admin/embedding", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(collectEmbPayload()),
+      });
+      els.btnEmbRun.disabled = true;
+      els.btnEmbRun.textContent = "向量化中...";
+      try {
+        const res = await apiFetch("/api/admin/embedding/run", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ limit: 48 }),
+        });
+        const data = await res.json();
+        els.embFeedback.hidden = false;
+        if (data.ok) {
+          els.embFeedback.className = "cred-feedback is-ok";
+          els.embFeedback.textContent = data.message || `已完成批量向量化：${data.embedded} 条`;
+          showToast(`已向量化 ${data.embedded} 条`);
+        } else {
+          els.embFeedback.className = "cred-feedback is-err";
+          els.embFeedback.textContent = data.error || "批量向量化失败";
+        }
+        await loadOverview();
+      } finally {
+        els.btnEmbRun.disabled = false;
+        els.btnEmbRun.textContent = "立即批量向量化";
+      }
+    });
+
+    els.btnEmbReset.addEventListener("click", async () => {
+      if (!confirm("确定清空全部历史向量并用当前 Embedding 模型重新生成吗？")) return;
+      const res = await apiFetch("/api/admin/embedding/reset", { method: "POST" });
+      if (res.ok) {
+        const d = await res.json();
+        showToast(`已清空 ${d.cleared} 条向量，将重新向量化`);
+        await loadOverview();
+      }
+    });
+
+    els.btnEmbClearKey.addEventListener("click", async () => {
+      await apiFetch("/api/admin/embedding", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ clear_api_key: true }),
+      });
+      showToast("已清除独立 Embedding Key，将默认复用 LLM Key");
+      await loadOverview();
     });
   }
 

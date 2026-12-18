@@ -130,6 +130,77 @@
       </form>
     </section>
 
+    <!-- Section 1.5: RAG Embedding Vector Model & Public Q&A Settings -->
+    <section class="admin-section">
+      <div class="admin-section-head">
+        <h2>RAG 向量模型 (Embedding) 与 AI 行情问答</h2>
+        <span class="admin-section-sub" id="embStatsLine">正在读取数据库引擎与向量化进度...</span>
+      </div>
+      <form class="cred-card" id="embForm" style="background:var(--bg-surface)">
+        <div class="cred-feedback" id="embLiveBanner" style="margin:0 0 12px">正在读取 RAG 状态...</div>
+        <div class="llm-grid">
+          <div class="cred-field">
+            <div class="cred-label-row">
+              <label for="embBaseUrl">Embedding API Base URL（留空自动复用上方 LLM 地址）</label>
+              <span class="preset-row">
+                <button type="button" class="expand-btn" data-emb-preset="|bge-m3">复用+bge-m3</button>
+                <button type="button" class="expand-btn" data-emb-preset="|Qwen3-Embedding-0.6B">复用+Qwen3-Emb</button>
+                <button type="button" class="expand-btn" data-emb-preset="http://127.0.0.1:11434/v1|nomic-embed-text">Ollama</button>
+              </span>
+            </div>
+            <input class="cred-input" id="embBaseUrl" type="text" placeholder="留空则自动复用上方 LLM Base URL，或填独立 http://10.0.x.x:port/v1">
+          </div>
+
+          <div class="cred-field">
+            <div class="cred-label-row">
+              <label for="embApiKey">Embedding API Key（留空自动复用上方 LLM Key）</label>
+              <span id="embKeyStatus">默认复用 LLM Key</span>
+            </div>
+            <input class="cred-input" id="embApiKey" type="password" autocomplete="off" placeholder="留空复用 LLM Key，或填独立 Key">
+          </div>
+
+          <div class="cred-field">
+            <div class="cred-label-row">
+              <label for="embModel">Embedding 模型名称（自动适配任意向量维度）</label>
+              <span id="embDimInfo">待检测维度</span>
+            </div>
+            <input class="cred-input" id="embModel" type="text" placeholder="例如：bge-m3 / Qwen3-Embedding-0.6B / text-embedding-3-small" required>
+          </div>
+
+          <div class="cred-field">
+            <div class="cred-label-row">
+              <label>RAG 问答入口与限流保护</label>
+              <span>保护自托管大模型算力</span>
+            </div>
+            <div class="llm-inline-controls">
+              <label class="thumb-toggle" style="font-weight:500">
+                <input type="checkbox" id="embEnabled">
+                <span>后台自动向量化</span>
+              </label>
+              <label class="thumb-toggle" style="font-weight:500">
+                <input type="checkbox" id="ragEnabled" checked>
+                <span>开启 AI 问行情</span>
+              </label>
+              <label class="thumb-toggle" style="font-weight:500">
+                <input type="checkbox" id="ragPublic" checked>
+                <span>公开给所有访客</span>
+              </label>
+              <label class="llm-num-label">每分限 <input class="cred-input llm-num" id="ragRateMin" type="number" min="1" max="60" value="4"></label>
+              <label class="llm-num-label">每天限 <input class="cred-input llm-num" id="ragRateDay" type="number" min="1" max="500" value="30"></label>
+            </div>
+          </div>
+        </div>
+
+        <div class="cred-actions">
+          <button type="submit" class="btn btn-primary" id="btnEmbSaveTest">保存并测试向量接口</button>
+          <button type="button" class="btn" id="btnEmbRun">立即批量向量化</button>
+          <button type="button" class="btn" id="btnEmbReset" title="切换不同 Embedding 模型后点击重建向量">清空并重建全量向量</button>
+          <button type="button" class="btn" id="btnEmbClearKey" hidden>清除独立 Key</button>
+        </div>
+        <div class="cred-feedback" id="embFeedback" hidden></div>
+      </form>
+    </section>
+
     <!-- Section 2: Cookie Credentials -->
     <section class="admin-section">
       <div class="admin-section-head">

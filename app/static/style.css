@@ -1772,6 +1772,204 @@ kbd {
   border-color: var(--accent-pcb);
 }
 
+/* AI Ask Trigger & Hybrid RAG Slide-over Drawer */
+.btn-ai-ask {
+  border-color: color-mix(in srgb, var(--accent-pcb) 42%, var(--border-hair));
+  background: var(--accent-pcb-soft);
+  color: var(--accent-pcb);
+  font-weight: 600;
+}
+.btn-ai-ask:hover {
+  background: var(--accent-pcb);
+  color: #fff;
+  border-color: var(--accent-pcb);
+}
+.fab-ask-ai {
+  position: fixed;
+  right: 20px;
+  bottom: 20px;
+  z-index: 55;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 38px;
+  padding: 0 14px;
+  border: 1px solid var(--accent-pcb);
+  border-radius: 99px;
+  background: var(--accent-pcb);
+  color: #fff;
+  font-size: 13px;
+  font-weight: 600;
+  box-shadow: 0 6px 20px rgba(15, 118, 110, 0.28);
+  cursor: pointer;
+  transition: transform 0.15s ease, box-shadow 0.15s ease;
+}
+.fab-ask-ai:hover {
+  transform: translateY(-1px);
+  box-shadow: 0 8px 24px rgba(15, 118, 110, 0.36);
+}
+[data-theme="dark"] .fab-ask-ai {
+  color: #071915;
+}
+.rag-drawer {
+  width: min(560px, 95vw);
+  display: flex;
+  flex-direction: column;
+}
+.rag-messages {
+  flex: 1;
+  overflow-y: auto;
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.rag-welcome {
+  padding: 10px 0;
+}
+.rag-welcome-title {
+  font-size: 12.5px;
+  color: var(--ink-secondary);
+  margin: 0 0 10px;
+}
+.rag-starters {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.rag-starter-chip {
+  text-align: left;
+  padding: 8px 11px;
+  border: 1px solid var(--border-hair);
+  border-radius: var(--radius);
+  background: var(--bg-canvas);
+  color: var(--ink-primary);
+  font-size: 12.5px;
+  cursor: pointer;
+  transition: border-color 0.14s ease, background 0.14s ease;
+}
+.rag-starter-chip:hover {
+  border-color: var(--accent-pcb);
+  background: var(--accent-pcb-soft);
+}
+.rag-turn {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.rag-user-bubble {
+  align-self: flex-end;
+  max-width: 86%;
+  padding: 8px 12px;
+  border-radius: 10px 10px 2px 10px;
+  background: var(--accent-pcb);
+  color: #fff;
+  font-size: 13px;
+  line-height: 1.5;
+}
+[data-theme="dark"] .rag-user-bubble {
+  color: #071915;
+  font-weight: 500;
+}
+.rag-ai-card {
+  padding: 12px 14px;
+  border: 1px solid var(--border-hair);
+  border-radius: var(--radius);
+  background: var(--bg-canvas);
+}
+.rag-meta-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--ink-muted);
+  margin-bottom: 8px;
+  padding-bottom: 6px;
+  border-bottom: 1px dashed var(--border-hair);
+}
+.rag-trend-pill {
+  padding: 1px 6px;
+  border-radius: 3px;
+  background: var(--accent-copper-soft);
+  color: var(--accent-copper);
+  font-weight: 500;
+}
+.rag-answer {
+  font-size: 13.2px;
+  line-height: 1.68;
+  color: var(--ink-primary);
+  word-break: break-word;
+}
+.rag-answer p { margin: 0 0 8px; }
+.rag-answer p:last-child { margin-bottom: 0; }
+.rag-answer ul { margin: 4px 0 8px; padding-left: 18px; }
+.rag-answer li { margin-bottom: 4px; }
+.rag-cite {
+  display: inline-block;
+  padding: 0 5px;
+  margin: 0 1px;
+  border-radius: 3px;
+  background: var(--accent-pcb-soft);
+  color: var(--accent-pcb);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  text-decoration: none;
+}
+.rag-cite:hover {
+  background: var(--accent-pcb);
+  color: #fff;
+}
+.rag-sources-box {
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border-hair);
+  font-size: 11.5px;
+}
+.rag-sources-box summary {
+  cursor: pointer;
+  color: var(--ink-secondary);
+  user-select: none;
+}
+.rag-sources-list {
+  list-style: none;
+  margin: 6px 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.rag-sources-list li {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  line-height: 1.45;
+}
+.rag-sources-list a {
+  color: var(--ink-primary);
+  text-decoration: none;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.rag-sources-list a:hover {
+  color: var(--accent-pcb);
+  text-decoration: underline;
+}
+.rag-input-bar {
+  display: flex;
+  gap: 8px;
+  padding: 12px 14px;
+  border-top: 1px solid var(--border-hair);
+  background: var(--bg-surface);
+}
+.rag-input {
+  flex: 1;
+  font-family: var(--font-sans);
+  font-size: 13px;
+}
+
 /* Toast */
 .toast {
   position: fixed;
