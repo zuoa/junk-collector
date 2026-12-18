@@ -1557,11 +1557,19 @@ kbd {
 }
 .reader-gallery-tile {
   display: block;
+  width: 100%;
+  padding: 0;
   border: 1px solid var(--border-hair);
   border-radius: var(--radius);
   overflow: hidden;
   aspect-ratio: 4 / 3;
   background: var(--bg-canvas);
+  cursor: zoom-in;
+}
+.reader-gallery-tile:hover {
+  border-color: var(--accent-pcb);
+}
+.col-thumb img {
   cursor: zoom-in;
 }
 .reader-gallery-tile img {

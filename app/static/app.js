@@ -322,11 +322,12 @@
         : "";
 
       const imgs = Array.isArray(it.images) && it.images.length ? it.images : (it.image_url ? [it.image_url] : []);
+      currentReaderImages = imgs;
       const imgsHtml = imgs.length
         ? `<div class="reader-gallery">${imgs
             .map(
               (u, idx) =>
-                `<a class="reader-gallery-tile" href="${escHtml(u)}" target="_blank" rel="noopener noreferrer" title="点击查看大图 (${idx + 1}/${imgs.length})"><img src="${escHtml(u)}" alt="" loading="lazy" decoding="async" referrerpolicy="no-referrer"></a>`
+                `<button type="button" class="reader-gallery-tile" data-reader-img-idx="${idx}" title="点击站内放大预览 (${idx + 1}/${imgs.length})"><img src="${escHtml(u)}" alt="" loading="lazy" decoding="async" referrerpolicy="no-referrer"></button>`
             )
             .join("")}</div>`
         : "";
@@ -567,8 +568,13 @@
 
   els.btnLoadMore.addEventListener("click", () => loadItems(true));
 
-  // Delegate clicks inside feedList (open reader/AI report, device-type quick filter, star)
+  // Delegate clicks inside feedList (thumbnail in-site preview, device-type quick filter, reader, star)
   els.feedList.addEventListener("click", (e) => {
+    const thumbImg = e.target.closest(".col-thumb img");
+    if (thumbImg && thumbImg.src) {
+      openSiteLightbox([thumbImg.src], 0);
+      return;
+    }
     const devFilterBtn = e.target.closest("[data-filter-dev]");
     if (devFilterBtn) {
       const dt = devFilterBtn.dataset.filterDev;
@@ -650,6 +656,8 @@
     const tag = (e.target && e.target.tagName) || "";
     const inInput = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
     if (e.key === "Escape") {
+      const lbRoot = $("#imgLightbox");
+      if (lbRoot && !lbRoot.hidden) return;
       if (els.drawer.classList.contains("is-open")) closeDrawer();
       else if (inInput) e.target.blur();
       return;
@@ -908,6 +916,94 @@
       closeRagDrawer();
     }
   });
+
+  // --- In-Site Image Lightbox (for Quick-Reader Drawer & Feed Thumbnails) ---
+  let currentReaderImages = [];
+  let lbImgs = [];
+  let lbIdx = 0;
+  const lbEls = {
+    root: $("#imgLightbox"),
+    img: $("#lbImg"),
+    stage: $("#lbStage"),
+    counter: $("#lbCounter"),
+    zoomBtn: $("#lbZoomBtn"),
+    closeBtn: $("#lbCloseBtn"),
+    prevBtn: $("#lbPrevBtn"),
+    nextBtn: $("#lbNextBtn"),
+  };
+
+  function renderSiteLightbox() {
+    if (!lbEls.root || !lbImgs.length) return;
+    lbEls.img.src = lbImgs[lbIdx] || "";
+    lbEls.img.classList.remove("is-zoomed");
+    lbEls.zoomBtn.textContent = "1:1 放大";
+    lbEls.counter.textContent = `${lbIdx + 1} / ${lbImgs.length}`;
+    const multi = lbImgs.length > 1;
+    lbEls.prevBtn.hidden = !multi;
+    lbEls.nextBtn.hidden = !multi;
+  }
+
+  function openSiteLightbox(images, startIdx = 0) {
+    if (!lbEls.root || !images || !images.length) return;
+    lbImgs = images;
+    lbIdx = Math.max(0, Math.min(images.length - 1, startIdx));
+    renderSiteLightbox();
+    lbEls.root.hidden = false;
+    document.body.style.overflow = "hidden";
+  }
+
+  function closeSiteLightbox() {
+    if (!lbEls.root) return;
+    lbEls.root.hidden = true;
+    document.body.style.overflow = "";
+  }
+
+  function toggleSiteZoom() {
+    if (!lbEls.img) return;
+    const zoomed = lbEls.img.classList.toggle("is-zoomed");
+    lbEls.zoomBtn.textContent = zoomed ? "适应屏幕" : "1:1 放大";
+  }
+
+  if (els.drawerBody) {
+    els.drawerBody.addEventListener("click", (e) => {
+      const tile = e.target.closest("[data-reader-img-idx]");
+      if (!tile) return;
+      openSiteLightbox(currentReaderImages, Number(tile.dataset.readerImgIdx) || 0);
+    });
+  }
+  if (lbEls.root) {
+    lbEls.closeBtn.addEventListener("click", closeSiteLightbox);
+    lbEls.zoomBtn.addEventListener("click", toggleSiteZoom);
+    lbEls.img.addEventListener("click", (e) => {
+      e.stopPropagation();
+      toggleSiteZoom();
+    });
+    lbEls.stage.addEventListener("click", (e) => {
+      if (e.target === lbEls.stage) closeSiteLightbox();
+    });
+    lbEls.prevBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      lbIdx = (lbIdx - 1 + lbImgs.length) % lbImgs.length;
+      renderSiteLightbox();
+    });
+    lbEls.nextBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      lbIdx = (lbIdx + 1) % lbImgs.length;
+      renderSiteLightbox();
+    });
+    document.addEventListener("keydown", (e) => {
+      if (lbEls.root.hidden) return;
+      if (e.key === "Escape") {
+        closeSiteLightbox();
+      } else if (e.key === "ArrowLeft" && lbImgs.length > 1) {
+        lbIdx = (lbIdx - 1 + lbImgs.length) % lbImgs.length;
+        renderSiteLightbox();
+      } else if (e.key === "ArrowRight" && lbImgs.length > 1) {
+        lbIdx = (lbIdx + 1) % lbImgs.length;
+        renderSiteLightbox();
+      }
+    });
+  }
 
   // Initial sync
   updateSavedUI();

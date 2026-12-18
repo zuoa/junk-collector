@@ -344,6 +344,22 @@
   </aside>
   {% endif %}
 
+  <!-- In-Site Image Lightbox Modal -->
+  <div class="img-lightbox" id="imgLightbox" role="dialog" aria-modal="true" aria-label="站内图片放大预览" hidden>
+    <div class="lb-topbar">
+      <span class="lb-counter" id="lbCounter">1 / 1</span>
+      <div class="lb-actions">
+        <button type="button" class="lb-btn" id="lbZoomBtn" title="切换 100% 原始尺寸">1:1 放大</button>
+        <button type="button" class="lb-btn lb-close" id="lbCloseBtn" aria-label="关闭预览">✕</button>
+      </div>
+    </div>
+    <button type="button" class="lb-nav lb-prev" id="lbPrevBtn" aria-label="上一张" hidden>‹</button>
+    <div class="lb-stage" id="lbStage">
+      <img class="lb-img" id="lbImg" src="" alt="放大预览" referrerpolicy="no-referrer">
+    </div>
+    <button type="button" class="lb-nav lb-next" id="lbNextBtn" aria-label="下一张" hidden>›</button>
+  </div>
+
   <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
 
   <script>

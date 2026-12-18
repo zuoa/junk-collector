@@ -398,7 +398,6 @@
     <div class="lb-topbar">
       <span class="lb-counter" id="lbCounter">1 / 1</span>
       <div class="lb-actions">
-        <a class="lb-btn" id="lbOrigLink" href="#" target="_blank" rel="noopener noreferrer">原图 ↗</a>
         <button type="button" class="lb-btn" id="lbZoomBtn" title="切换 100% 原始尺寸">1:1 放大</button>
         <button type="button" class="lb-btn lb-close" id="lbCloseBtn" aria-label="关闭预览">✕</button>
       </div>
@@ -476,7 +475,6 @@
       const lbImg = document.getElementById('lbImg');
       const lbStage = document.getElementById('lbStage');
       const lbCounter = document.getElementById('lbCounter');
-      const lbOrigLink = document.getElementById('lbOrigLink');
       const lbZoomBtn = document.getElementById('lbZoomBtn');
       const lbCloseBtn = document.getElementById('lbCloseBtn');
       const lbPrevBtn = document.getElementById('lbPrevBtn');
@@ -488,7 +486,6 @@
         lbImg.src = src;
         lbImg.classList.remove('is-zoomed');
         lbZoomBtn.textContent = '1:1 放大';
-        lbOrigLink.href = src;
         lbCounter.textContent = `${lbIdx + 1} / ${galleryImgs.length}`;
         const multi = galleryImgs.length > 1;
         lbPrevBtn.hidden = !multi;
