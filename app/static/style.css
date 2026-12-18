@@ -1684,26 +1684,44 @@ kbd {
 /* Device Type Multi-Filter Strip & Row Pill */
 .dtype-bar {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   justify-content: space-between;
   gap: 8px;
-  padding: 6px 0 8px;
+  padding: 7px 0 8px;
   border-bottom: 1px solid var(--border-hair);
 }
 .dtype-scroll {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 5px;
-  overflow-x: auto;
-  scrollbar-width: none;
   flex: 1;
   min-width: 0;
+  max-height: 29px;
+  overflow: hidden;
   padding: 1px 0;
 }
-.dtype-scroll::-webkit-scrollbar { display: none; }
+.dtype-bar.is-expanded .dtype-scroll {
+  max-height: none;
+  overflow: visible;
+}
 .dtype-chip {
   flex-shrink: 0;
   white-space: nowrap;
+}
+.dtype-toggle-btn {
+  padding: 2px 7px;
+  border: 1px solid var(--border-hair);
+  border-radius: var(--radius);
+  background: var(--bg-surface);
+  color: var(--ink-secondary);
+  font-size: 11.5px;
+  height: 25px;
+  white-space: nowrap;
+}
+.dtype-toggle-btn:hover {
+  border-color: var(--accent-pcb);
+  color: var(--accent-pcb);
 }
 .dtype-chip.dtype-zero {
   opacity: 0.58;

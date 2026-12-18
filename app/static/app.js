@@ -42,6 +42,8 @@
     favDevCount: $("#favDevCount"),
     btnSaveFavDevices: $("#btnSaveFavDevices"),
     btnClearDevices: $("#btnClearDevices"),
+    btnToggleDtypes: $("#btnToggleDtypes"),
+    dtypeBar: $("#dtypeBar"),
     sortGroup: $("#sortGroup"),
     toggleThumbs: $("#toggleThumbs"),
     feedList: $("#feedList"),
@@ -513,6 +515,22 @@
       state.device_types = [];
       syncDeviceTypeUI();
       loadItems(false);
+    });
+  }
+  const DTYPE_EXPAND_KEY = "binlog-dtype-expanded";
+  function applyDtypeExpanded(expanded) {
+    if (!els.dtypeBar || !els.btnToggleDtypes) return;
+    els.dtypeBar.classList.toggle("is-expanded", expanded);
+    els.btnToggleDtypes.setAttribute("aria-expanded", expanded ? "true" : "false");
+    els.btnToggleDtypes.textContent = expanded ? "收起 ▴" : "展开全部 ▾";
+  }
+  if (els.btnToggleDtypes) {
+    const savedExp = localStorage.getItem(DTYPE_EXPAND_KEY) === "1" || state.device_types.length > 0;
+    applyDtypeExpanded(savedExp);
+    els.btnToggleDtypes.addEventListener("click", () => {
+      const next = !els.dtypeBar.classList.contains("is-expanded");
+      localStorage.setItem(DTYPE_EXPAND_KEY, next ? "1" : "0");
+      applyDtypeExpanded(next);
     });
   }
   syncDeviceTypeUI();
