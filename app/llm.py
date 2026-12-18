@@ -8,6 +8,8 @@ from typing import Any, Optional
 
 import httpx
 
+from app.classifier import classify_device_type
+from app.config import DEVICE_TYPE_SET, DEVICE_TYPES
 from app.crawlers import enrich_missing_contents
 from app.db import (
     get_item_by_id,
@@ -33,6 +35,7 @@ SYSTEM_PROMPT = """你是一名资深中文数码硬件玩家（“垃圾佬”�
   "is_valid": true,
   "invalid_reason": "若 is_valid 为 false，用<=20字说明原因（如：个人装机求助帖 / 故障提问 / 求软件链接 / 纯水帖）；若有效则留空字符串",
   "product_name": "最适合直接去闲鱼搜索二手/比价的精炼商品名称（<=20字，仅保留品牌+核心型号/品类，例如 小米 AX3000T、联想 WL300 鼠标、J4125 工控小主机、RTX 3070Ti；严禁包含 移动端/国补/包邮/求助/刷机/实测/价格 等非商品名修饰词；若无具体可购买商品则留空）",
+  "device_type": "具体商品/设备品类，必须严格从以下20选1（若完全不涉及具体设备则留空）：小主机/瘦客户机 | NAS/矿渣 | 路由器/光猫 | 交换机/网卡 | 服务器/工作站 | 开发板/SBC | 数据线/充电 | 存储/SSD/硬盘 | 内存 | CPU/主板 | 显卡 | 电源/散热/机箱 | 手机/平板 | 笔记本 | 显示器/便携屏 | 键鼠/拓展坞 | 耳机/音频 | 掌机/游戏机 | 智能家居/摄像 | 工具/仪表",
   "one_liner": "一句话核心结论（<=45字，去标题党，直击物品、核心规格、价格或折腾价值）",
   "hardware": ["主要硬件或核心芯片型号，最多4个，例如 N100、I226-V、AX3000T、RX580、RTL9617"],
   "price_text": "精准标价，如 ¥65 或 $199；若正文与标题均无明确价格则留空字符串",
@@ -242,10 +245,20 @@ def _normalize_analysis(raw: dict[str, Any]) -> dict[str, Any]:
         is_valid = bool(is_valid_raw)
     invalid_reason = str(raw.get("invalid_reason") or "").strip()[:80] if not is_valid else ""
 
+    raw_dtype = str(raw.get("device_type") or "").strip()
+    device_type = raw_dtype if raw_dtype in DEVICE_TYPE_SET else ""
+    if not device_type and raw_dtype:
+        # Try fuzzy match against canonical DEVICE_TYPES (e.g. "数据线" -> "数据线/充电", "小主机" -> "小主机/瘦客户机")
+        for dt in DEVICE_TYPES:
+            if raw_dtype in dt or any(part in raw_dtype for part in dt.split("/")):
+                device_type = dt
+                break
+
     return {
         "is_valid": is_valid,
         "invalid_reason": invalid_reason,
         "product_name": product_name,
+        "device_type": device_type,
         "one_liner": str(raw.get("one_liner") or "").strip(),
         "hardware": hardware,
         "price_text": str(raw.get("price_text") or "").strip(),
@@ -350,6 +363,13 @@ async def analyze_batch(
                                 disable_thinking=disable_think,
                             )
                             parsed = _normalize_analysis(_extract_json_object(raw_reply))
+                            if not parsed.get("device_type"):
+                                parsed["device_type"] = classify_device_type(
+                                    item.get("title") or "",
+                                    product_name=parsed.get("product_name") or "",
+                                    hardware=parsed.get("hardware") or [],
+                                    summary=parsed.get("one_liner") or (item.get("summary") or ""),
+                                )
                             save_item_llm_analysis(item["id"], parsed, model)
                             # If valid item has concrete product_name + numeric price, run real-time multi-source price judge
                             final_pc = parsed.get("price_cny")

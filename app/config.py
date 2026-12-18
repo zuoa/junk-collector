@@ -37,6 +37,31 @@ CATEGORIES = [
 
 CATEGORY_MAP = {c["id"]: c for c in CATEGORIES}
 
+# Standardized hardware/product device types for precision filtering & user-pinned favorites
+DEVICE_TYPES = (
+    "小主机/瘦客户机",
+    "NAS/矿渣",
+    "路由器/光猫",
+    "交换机/网卡",
+    "服务器/工作站",
+    "开发板/SBC",
+    "数据线/充电",
+    "存储/SSD/硬盘",
+    "内存",
+    "CPU/主板",
+    "显卡",
+    "电源/散热/机箱",
+    "手机/平板",
+    "笔记本",
+    "显示器/便携屏",
+    "键鼠/拓展坞",
+    "耳机/音频",
+    "掌机/游戏机",
+    "智能家居/摄像",
+    "工具/仪表",
+)
+DEVICE_TYPE_SET = set(DEVICE_TYPES)
+
 # Active automated sources registry
 SOURCES = [
     {

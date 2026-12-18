@@ -1681,6 +1681,79 @@ kbd {
 .lb-prev { left: 14px; }
 .lb-next { right: 14px; }
 
+/* Device Type Multi-Filter Strip & Row Pill */
+.dtype-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 0 8px;
+  border-bottom: 1px solid var(--border-hair);
+}
+.dtype-scroll {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  overflow-x: auto;
+  scrollbar-width: none;
+  flex: 1;
+  min-width: 0;
+  padding: 1px 0;
+}
+.dtype-scroll::-webkit-scrollbar { display: none; }
+.dtype-chip {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+.dtype-chip.dtype-zero {
+  opacity: 0.58;
+}
+.dtype-chip.is-fav-mark::after {
+  content: " ★";
+  color: var(--accent-amber);
+  font-size: 10px;
+}
+.dtype-cnt {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  opacity: 0.72;
+  margin-left: 2px;
+}
+.dtype-fav-chip {
+  flex-shrink: 0;
+  white-space: nowrap;
+  border-color: color-mix(in srgb, var(--accent-amber) 45%, var(--border-hair));
+  color: var(--accent-amber);
+}
+.dtype-fav-chip.is-active {
+  background: var(--accent-amber);
+  border-color: var(--accent-amber);
+  color: #1a1204;
+}
+.dtype-ops {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.dev-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 3px;
+  border: 1px solid color-mix(in srgb, var(--accent-pcb) 28%, var(--border-hair));
+  background: var(--accent-pcb-soft);
+  color: var(--accent-pcb);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.45;
+  text-decoration: none;
+  cursor: pointer;
+}
+.dev-pill:hover {
+  border-color: var(--accent-pcb);
+}
+
 /* Toast */
 .toast {
   position: fixed;

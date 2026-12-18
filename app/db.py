@@ -159,6 +159,7 @@ def init_db() -> None:
             ("price_advice", "TEXT DEFAULT ''"),
             ("benchmark_json", "TEXT DEFAULT '{}'"),
             ("images_json", "TEXT DEFAULT '[]'"),
+            ("device_type", "TEXT DEFAULT ''"),
         ]
         for col_name, col_def in migrations:
             if col_name not in existing_cols:
@@ -166,6 +167,7 @@ def init_db() -> None:
 
         conn.execute("CREATE INDEX IF NOT EXISTS idx_items_llm_status ON items(llm_status, published_ts DESC);")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_items_deal_type ON items(deal_type, published_ts DESC);")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_items_device_type ON items(device_type, published_ts DESC);")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_items_content_fetched ON items(content_fetched, published_ts DESC);")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_items_valid_pub ON items(is_valid, published_ts DESC);")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_items_price_level ON items(price_level, published_ts DESC);")
@@ -255,16 +257,18 @@ def upsert_items(rows: list[dict[str, Any]]) -> int:
                 pub_ts = now
 
             existing = conn.execute(
-                "SELECT id, replies, price_text, content, content_fetched, image_url, COALESCE(images_json, '[]') AS images_json FROM items WHERE url_hash = ?",
+                "SELECT id, replies, price_text, content, content_fetched, image_url, COALESCE(images_json, '[]') AS images_json, COALESCE(device_type, '') AS device_type FROM items WHERE url_hash = ?",
                 (uh,),
             ).fetchone()
             item_content = (item.get("content") or "")[:16000]
             item_content_fetched = 1 if item.get("content_fetched") else 0
             incoming_imgs = _merge_images("[]", item.get("images"), item.get("image_url") or "")
             primary_img = (item.get("image_url") or "").strip() or (incoming_imgs[0] if incoming_imgs else "")
+            item_dtype = (item.get("device_type") or "").strip()[:24]
             if existing:
                 merged_imgs = _merge_images(existing["images_json"], incoming_imgs, existing["image_url"] or primary_img)
                 merged_primary = existing["image_url"] or primary_img or (merged_imgs[0] if merged_imgs else "")
+                merged_dtype = existing["device_type"] or item_dtype
                 # Refresh dynamic fields; backfill content & multi-images if newly available
                 conn.execute(
                     """
@@ -277,6 +281,7 @@ def upsert_items(rows: list[dict[str, Any]]) -> int:
                         content_fetched = CASE WHEN content_fetched = 0 AND ? = 1 THEN 1 ELSE content_fetched END,
                         image_url = ?,
                         images_json = ?,
+                        device_type = ?,
                         fetched_ts = ?
                     WHERE id = ?
                     """,
@@ -290,6 +295,7 @@ def upsert_items(rows: list[dict[str, Any]]) -> int:
                         item_content_fetched,
                         merged_primary,
                         json.dumps(merged_imgs, ensure_ascii=False),
+                        merged_dtype,
                         now,
                         existing["id"],
                     ),
@@ -300,8 +306,8 @@ def upsert_items(rows: list[dict[str, Any]]) -> int:
                     INSERT INTO items (
                         url_hash, title, url, source_id, source_name, category,
                         price_text, price_cny, mall, summary, content, content_fetched,
-                        tags_json, image_url, images_json, author, replies, junk_score, published_ts, fetched_ts
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        tags_json, image_url, images_json, device_type, author, replies, junk_score, published_ts, fetched_ts
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         uh,
@@ -319,6 +325,7 @@ def upsert_items(rows: list[dict[str, Any]]) -> int:
                         tags_json,
                         primary_img,
                         json.dumps(incoming_imgs, ensure_ascii=False),
+                        item_dtype,
                         item.get("author") or "",
                         int(item.get("replies") or 0),
                         int(item.get("junk_score") or 50),
@@ -407,10 +414,37 @@ def _format_row(row: sqlite3.Row, include_content: bool = False) -> dict[str, An
     return d
 
 
+def backfill_missing_device_types() -> int:
+    """Fast startup backfill classifying existing items that have no device_type yet."""
+    from app.classifier import classify_device_type
+
+    updated = 0
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT id, title, product_name, hardware_json, summary FROM items WHERE COALESCE(device_type, '') = ''"
+        ).fetchall()
+        for r in rows:
+            try:
+                hw = json.loads(r["hardware_json"] or "[]")
+            except Exception:
+                hw = []
+            dtype = classify_device_type(
+                r["title"] or "",
+                product_name=r["product_name"] or "",
+                hardware=hw,
+                summary=r["summary"] or "",
+            )
+            if dtype:
+                conn.execute("UPDATE items SET device_type = ? WHERE id = ?", (dtype, r["id"]))
+                updated += 1
+    return updated
+
+
 def query_items(
     category: str = "all",
     source_id: str = "",
     deal_type: str = "",
+    device_type: str = "",
     q: str = "",
     max_price: Optional[float] = None,
     has_price_only: bool = False,
@@ -447,6 +481,16 @@ def query_items(
         where.append("deal_type = ?")
         params.append(deal_type)
 
+    if device_type:
+        dtypes = [d.strip() for d in device_type.split(",") if d.strip()]
+        if len(dtypes) == 1:
+            where.append("device_type = ?")
+            params.append(dtypes[0])
+        elif len(dtypes) > 1:
+            ph = ",".join("?" for _ in dtypes)
+            where.append(f"device_type IN ({ph})")
+            params.extend(dtypes)
+
     if ai_only:
         where.append("llm_status = 'done'")
 
@@ -466,9 +510,9 @@ def query_items(
             like = f"%{tok}%"
             where.append(
                 "(title LIKE ? OR summary LIKE ? OR content LIKE ? OR tags_json LIKE ? "
-                "OR hardware_json LIKE ? OR product_name LIKE ? OR ai_summary LIKE ? OR deal_type LIKE ? OR mall LIKE ? OR source_name LIKE ?)"
+                "OR hardware_json LIKE ? OR product_name LIKE ? OR ai_summary LIKE ? OR deal_type LIKE ? OR device_type LIKE ? OR mall LIKE ? OR source_name LIKE ?)"
             )
-            params.extend([like] * 10)
+            params.extend([like] * 11)
 
     where_sql = f"WHERE {' AND '.join(where)}" if where else ""
 
@@ -485,7 +529,8 @@ def query_items(
             f"""
             SELECT id, url_hash, title, url, source_id, source_name, category,
                    price_text, price_cny, price_note, mall, summary, tags_json,
-                   hardware_json, product_name, deal_type, ai_summary, ai_verdict, worth_stars,
+                   hardware_json, product_name, deal_type, COALESCE(device_type, '') AS device_type,
+                   ai_summary, ai_verdict, worth_stars,
                    COALESCE(price_level, '') AS price_level,
                    COALESCE(market_ref, '') AS market_ref,
                    price_diff_pct,
@@ -518,7 +563,8 @@ def get_item_by_id(item_id: int) -> Optional[dict[str, Any]]:
             """
             SELECT id, url_hash, title, url, source_id, source_name, category,
                    price_text, price_cny, price_note, mall, summary, content, content_fetched,
-                   tags_json, hardware_json, product_name, deal_type, ai_summary, ai_verdict, worth_stars,
+                   tags_json, hardware_json, product_name, deal_type, COALESCE(device_type, '') AS device_type,
+                   ai_summary, ai_verdict, worth_stars,
                    COALESCE(price_level, '') AS price_level,
                    COALESCE(market_ref, '') AS market_ref,
                    price_diff_pct,
@@ -825,6 +871,7 @@ def save_item_llm_analysis(item_id: int, analysis: dict[str, Any], model_name: s
     tags = analysis.get("tags") or []
     product_name = (analysis.get("product_name") or "").strip()[:32]
     deal_type = (analysis.get("deal_type") or "").strip()[:16]
+    device_type = (analysis.get("device_type") or "").strip()[:24]
     ai_summary = (analysis.get("one_liner") or "").strip()[:160]
     ai_verdict = (analysis.get("verdict") or "").strip()[:200]
     price_note = (analysis.get("price_note") or "").strip()[:80]
@@ -859,6 +906,7 @@ def save_item_llm_analysis(item_id: int, analysis: dict[str, Any], model_name: s
                 invalid_reason = ?,
                 product_name = ?,
                 deal_type = ?,
+                device_type = CASE WHEN ? != '' THEN ? ELSE device_type END,
                 hardware_json = ?,
                 ai_summary = ?,
                 ai_verdict = ?,
@@ -878,6 +926,8 @@ def save_item_llm_analysis(item_id: int, analysis: dict[str, Any], model_name: s
                 invalid_reason,
                 product_name,
                 deal_type,
+                device_type,
+                device_type,
                 json.dumps(hardware[:5], ensure_ascii=False),
                 ai_summary,
                 ai_verdict,
@@ -1070,6 +1120,10 @@ def get_stats() -> dict[str, Any]:
             f"SELECT deal_type, COUNT(*) AS cnt FROM items WHERE {pub_where} AND deal_type != '' GROUP BY deal_type",
             pub_params,
         ).fetchall()
+        dev_rows = conn.execute(
+            f"SELECT device_type, COUNT(*) AS cnt FROM items WHERE {pub_where} AND COALESCE(device_type, '') != '' GROUP BY device_type ORDER BY cnt DESC",
+            pub_params,
+        ).fetchall()
         run_rows = conn.execute("SELECT * FROM source_runs ORDER BY last_run_ts DESC").fetchall()
         last_update = conn.execute("SELECT MAX(last_run_ts) FROM source_runs").fetchone()[0] or 0
 
@@ -1077,6 +1131,7 @@ def get_stats() -> dict[str, Any]:
     cat_counts["all"] = total
     src_counts = {r["source_id"]: r["cnt"] for r in src_rows}
     deal_type_counts = {r["deal_type"]: r["cnt"] for r in dt_rows}
+    device_type_counts = {r["device_type"]: r["cnt"] for r in dev_rows}
     runs = {r["source_id"]: dict(r) for r in run_rows}
 
     return {
@@ -1094,6 +1149,7 @@ def get_stats() -> dict[str, Any]:
         "category_counts": cat_counts,
         "source_counts": src_counts,
         "deal_type_counts": deal_type_counts,
+        "device_type_counts": device_type_counts,
         "source_runs": runs,
         "last_update_ts": last_update,
     }

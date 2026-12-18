@@ -33,6 +33,7 @@ from app.config import (
     CATEGORY_MAP,
     CREDENTIAL_SOURCE_MAP,
     CREDENTIAL_SOURCES,
+    DEVICE_TYPES,
     HTTP_HEADERS,
     MANUAL_PORTALS,
     REFRESH_INTERVAL_MINUTES,
@@ -44,6 +45,7 @@ from app.config import (
 from app.crawlers import crawl_all_sources, enrich_missing_contents
 from app.db import (
     add_item_comment,
+    backfill_missing_device_types,
     cast_item_vote,
     delete_item_comment,
     get_conn,
@@ -168,6 +170,7 @@ async def _background_llm_loop() -> None:
 async def lifespan(_app: FastAPI):
     global _bg_task, _llm_bg_task
     init_db()
+    backfill_missing_device_types()
     ensure_admin_config()
     _bg_task = asyncio.create_task(_background_refresh_loop())
     _llm_bg_task = asyncio.create_task(_background_llm_loop())
@@ -205,7 +208,7 @@ app.mount("/static", CachedStaticFiles(directory=str(STATIC_DIR)), name="static"
 templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
 templates.env.filters["reltime"] = _format_rel_time
 
-ASSET_VERSION = "20261217r"
+ASSET_VERSION = "20261217s"
 VISITOR_COOKIE_NAME = "binlog_vid"
 _comment_rate: dict[str, list[float]] = defaultdict(list)
 
@@ -242,6 +245,7 @@ async def index(
     category: str = Query("all"),
     source: str = Query(""),
     deal_type: str = Query(""),
+    device_type: str = Query(""),
     q: str = Query(""),
     max_price: Optional[float] = Query(None),
     worth_buy: bool = Query(False),
@@ -253,6 +257,7 @@ async def index(
         category=category,
         source_id=source,
         deal_type=deal_type,
+        device_type=device_type,
         q=q,
         max_price=max_price,
         worth_buy_only=worth_buy,
@@ -271,12 +276,14 @@ async def index(
             "asset_v": ASSET_VERSION,
             "categories": CATEGORIES,
             "deal_types": DEAL_TYPES,
+            "device_types": DEVICE_TYPES,
             "manual_portals": MANUAL_PORTALS,
             "initial_items": data["items"],
             "initial_total": data["total"],
             "stats": stats,
             "active_category": category,
             "active_deal_type": deal_type,
+            "active_device_type": device_type,
             "active_q": q,
             "active_max_price": max_price,
             "active_worth_buy": worth_buy,
@@ -403,6 +410,7 @@ async def api_items(
     category: str = Query("all"),
     source: str = Query(""),
     deal_type: str = Query(""),
+    device_type: str = Query(""),
     q: str = Query(""),
     max_price: Optional[float] = Query(None),
     has_price: bool = Query(False),
@@ -412,7 +420,7 @@ async def api_items(
     limit: int = Query(45, ge=1, le=120),
     offset: int = Query(0, ge=0),
 ):
-    cache_key = f"items:{_cache_version}:{category}:{source}:{deal_type}:{q}:{max_price}:{has_price}:{ai_only}:{worth_buy}:{sort}:{limit}:{offset}"
+    cache_key = f"items:{_cache_version}:{category}:{source}:{deal_type}:{device_type}:{q}:{max_price}:{has_price}:{ai_only}:{worth_buy}:{sort}:{limit}:{offset}"
     now = time.time()
     cached = _api_cache.get(cache_key)
     if cached and now - cached[0] < _CACHE_TTL:
@@ -422,6 +430,7 @@ async def api_items(
             category=category,
             source_id=source,
             deal_type=deal_type,
+            device_type=device_type,
             q=q,
             max_price=max_price,
             has_price_only=has_price,
@@ -475,6 +484,7 @@ async def api_stats():
         "total": stats["total"],
         "under_100": stats["under_100"],
         "category_counts": stats["category_counts"],
+        "device_type_counts": stats["device_type_counts"],
         "last_update_ts": stats["last_update_ts"],
         "last_update_rel": _format_rel_time(stats["last_update_ts"]),
     }

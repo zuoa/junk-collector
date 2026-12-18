@@ -3,6 +3,7 @@
   const state = {
     category: init.category || "all",
     deal_type: init.deal_type || "",
+    device_types: init.device_type ? String(init.device_type).split(",").map((s) => s.trim()).filter(Boolean) : [],
     q: init.q || "",
     max_price: init.max_price || "",
     has_price: false,
@@ -16,6 +17,7 @@
   };
 
   const SAVED_KEY = "binlog-saved-v1";
+  const FAV_DEV_KEY = "binlog-fav-devices-v1";
   const CAT_LABELS = {
     deals: "好价",
     secondhand: "二手",
@@ -35,6 +37,11 @@
     btnHasPrice: $("#btnHasPrice"),
     btnWorthBuy: $("#btnWorthBuy"),
     dealTypeSelect: $("#dealTypeSelect"),
+    dtypeList: $("#dtypeList"),
+    btnFavDevices: $("#btnFavDevices"),
+    favDevCount: $("#favDevCount"),
+    btnSaveFavDevices: $("#btnSaveFavDevices"),
+    btnClearDevices: $("#btnClearDevices"),
     sortGroup: $("#sortGroup"),
     toggleThumbs: $("#toggleThumbs"),
     feedList: $("#feedList"),
@@ -134,6 +141,9 @@
       .map((t) => `<span class="hw-tag ${t === "百元白菜" ? "hw-tag-hot" : ""}">${escHtml(t)}</span>`)
       .join("");
 
+    const devPillHtml = item.device_type
+      ? `<button type="button" class="dev-pill" data-filter-dev="${escHtml(item.device_type)}" title="点击筛选「${escHtml(item.device_type)}」">${escHtml(item.device_type)}</button>`
+      : "";
     const mallHtml =
       item.mall && item.mall !== item.source_name
         ? `<span class="mall-text">${escHtml(item.mall)}</span>`
@@ -165,6 +175,7 @@
           ${aiLineHtml}
           <div class="row-sub-line">
             <span class="src-pill">${escHtml(item.source_name)}</span>
+            ${devPillHtml}
             ${mallHtml}
             ${hwHtml}
             ${tagsHtml}
@@ -195,6 +206,7 @@
     const params = new URLSearchParams();
     params.set("category", state.category);
     if (state.deal_type) params.set("deal_type", state.deal_type);
+    if (state.device_types.length) params.set("device_type", state.device_types.join(","));
     if (state.q.trim()) params.set("q", state.q.trim());
     if (state.max_price) params.set("max_price", state.max_price);
     if (state.has_price) params.set("has_price", "true");
@@ -241,6 +253,7 @@
     const p = new URLSearchParams();
     if (state.category && state.category !== "all") p.set("category", state.category);
     if (state.deal_type) p.set("deal_type", state.deal_type);
+    if (state.device_types.length) p.set("device_type", state.device_types.join(","));
     if (state.q.trim()) p.set("q", state.q.trim());
     if (state.max_price) p.set("max_price", state.max_price);
     if (state.worth_buy) p.set("worth_buy", "true");
@@ -406,6 +419,104 @@
     loadItems(false);
   });
 
+  // --- Device Type Multi-Select & Pinned Favorites ---
+  function getFavDevices() {
+    try {
+      const arr = JSON.parse(localStorage.getItem(FAV_DEV_KEY) || "[]");
+      return Array.isArray(arr) ? arr.filter(Boolean) : [];
+    } catch {
+      return [];
+    }
+  }
+  function setFavDevices(arr) {
+    localStorage.setItem(FAV_DEV_KEY, JSON.stringify(arr));
+    syncDeviceTypeUI();
+  }
+  function sameSet(a, b) {
+    if (a.length !== b.length || a.length === 0) return false;
+    const sb = new Set(b);
+    return a.every((x) => sb.has(x));
+  }
+  function syncDeviceTypeUI() {
+    if (!els.dtypeList) return;
+    const selected = new Set(state.device_types);
+    const favs = getFavDevices();
+    const allBtn = $("[data-dev-all]", els.dtypeList);
+    if (allBtn) allBtn.classList.toggle("is-active", selected.size === 0);
+    $$("[data-dev]", els.dtypeList).forEach((btn) => {
+      const dt = btn.dataset.dev;
+      btn.classList.toggle("is-active", selected.has(dt));
+      btn.classList.toggle("is-fav-mark", favs.includes(dt));
+    });
+    if (els.favDevCount) {
+      els.favDevCount.textContent = favs.length ? `(${favs.length})` : "";
+    }
+    if (els.btnFavDevices) {
+      els.btnFavDevices.classList.toggle("is-active", sameSet(state.device_types, favs));
+    }
+    if (els.btnSaveFavDevices) {
+      els.btnSaveFavDevices.hidden = selected.size === 0;
+      els.btnSaveFavDevices.textContent = sameSet(state.device_types, favs) ? "已是我的关注" : "存为关注";
+    }
+    if (els.btnClearDevices) {
+      els.btnClearDevices.hidden = selected.size === 0;
+    }
+  }
+  if (els.dtypeList) {
+    els.dtypeList.addEventListener("click", (e) => {
+      const allBtn = e.target.closest("[data-dev-all]");
+      if (allBtn) {
+        state.device_types = [];
+        syncDeviceTypeUI();
+        loadItems(false);
+        return;
+      }
+      const favBtn = e.target.closest("#btnFavDevices");
+      if (favBtn) {
+        const favs = getFavDevices();
+        if (!favs.length) {
+          showToast("先点击多选你常关注的品类，再点右侧「存为关注」即可记住");
+          return;
+        }
+        if (sameSet(state.device_types, favs)) {
+          state.device_types = [];
+        } else {
+          state.device_types = [...favs];
+        }
+        syncDeviceTypeUI();
+        loadItems(false);
+        return;
+      }
+      const devBtn = e.target.closest("[data-dev]");
+      if (devBtn) {
+        const dt = devBtn.dataset.dev;
+        const idx = state.device_types.indexOf(dt);
+        if (idx >= 0) {
+          state.device_types.splice(idx, 1);
+        } else {
+          state.device_types.push(dt);
+        }
+        syncDeviceTypeUI();
+        loadItems(false);
+      }
+    });
+  }
+  if (els.btnSaveFavDevices) {
+    els.btnSaveFavDevices.addEventListener("click", () => {
+      if (!state.device_types.length) return;
+      setFavDevices([...state.device_types]);
+      showToast(`已将 ${state.device_types.length} 个品类存为「我的关注」`);
+    });
+  }
+  if (els.btnClearDevices) {
+    els.btnClearDevices.addEventListener("click", () => {
+      state.device_types = [];
+      syncDeviceTypeUI();
+      loadItems(false);
+    });
+  }
+  syncDeviceTypeUI();
+
   els.sortGroup.addEventListener("click", (e) => {
     const btn = e.target.closest(".seg-btn");
     if (!btn) return;
@@ -438,8 +549,17 @@
 
   els.btnLoadMore.addEventListener("click", () => loadItems(true));
 
-  // Delegate clicks inside feedList (open reader/AI report, star)
+  // Delegate clicks inside feedList (open reader/AI report, device-type quick filter, star)
   els.feedList.addEventListener("click", (e) => {
+    const devFilterBtn = e.target.closest("[data-filter-dev]");
+    if (devFilterBtn) {
+      const dt = devFilterBtn.dataset.filterDev;
+      state.device_types = dt ? [dt] : [];
+      syncDeviceTypeUI();
+      loadItems(false);
+      showToast(`已筛选品类：${dt}`);
+      return;
+    }
     const readerBtn = e.target.closest("[data-open-reader]");
     if (readerBtn) {
       openReaderDrawer(readerBtn.dataset.openReader);

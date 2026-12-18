@@ -52,6 +52,9 @@
       <header class="detail-head">
         <div class="detail-badges">
           <a class="cat-pill-link" href="/?category={{ item.category }}">{{ cat_info.label }}</a>
+          {% if item.device_type %}
+          <a class="dev-pill" href="/?device_type={{ item.device_type | urlencode }}" title="查看全部「{{ item.device_type }}」情报">{{ item.device_type }}</a>
+          {% endif %}
           {% if item.deal_type %}
           <span class="deal-type-badge">{{ item.deal_type }}</span>
           {% endif %}
@@ -232,8 +235,9 @@
           </div>
 
           <div class="spec-cell">
-            <dt>呈现形式 / 分区</dt>
+            <dt>商品品类 / 呈现形式</dt>
             <dd>
+              {% if item.device_type %}<a class="dev-pill" href="/?device_type={{ item.device_type | urlencode }}">{{ item.device_type }}</a>{% endif %}
               {% if item.deal_type %}<span class="deal-type-badge">{{ item.deal_type }}</span>{% endif %}
               <span>{{ cat_info.label }}</span>
             </dd>

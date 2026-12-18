@@ -443,3 +443,92 @@ def resolve_goofish_query(item: dict) -> str:
     if item.get("llm_status") == "done" and not item.get("hardware"):
         return ""
     return clean_product_query(item.get("title") or "", item.get("hardware") or [])
+
+
+# Ordered from most specific accessory/device to broader hardware types
+_DEVICE_TYPE_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("数据线/充电", (
+        "数据线", "充电线", "快充线", "编织线", "type-c线", "c2c", "c to c", "雷电线", "usb4线", "hdmi线", "dp线", "网线", "光纤跳线",
+        "充电器", "充电头", "氮化镓", "gan", "充电宝", "移动电源", "排插", "插线板", "桌面充", "车充", "无线充", "诱骗线", "pd快充",
+    )),
+    ("键鼠/拓展坞", (
+        "机械键盘", "键盘", "鼠标", "轨迹球", "鼠标垫", "键帽", "轴体", "拓展坞", "扩展坞", "分线器", "hub", "雷电坞", "kvm", "采集卡",
+    )),
+    ("耳机/音频", (
+        "耳机", "耳塞", "airpods", "音箱", "音响", "蓝牙音箱", "解码器", "耳放", "功放", "dac", "声卡", "麦克风", "麦", "hifi", "动铁", "tws",
+    )),
+    ("掌机/游戏机", (
+        "掌机", "开源掌机", "复古掌机", "steam deck", "rog ally", "switch", "ps5", "ps4", "psv", "psp", "3ds", "xbox", "手柄", "playdate", "anbernic", "miyoo", "retroid", "ayaneo", "游戏机",
+    )),
+    ("显示器/便携屏", (
+        "显示器", "便携屏", "副屏", "墨水屏", "电子书", "kindle", "boox", "投影仪", "oled屏", "4k屏", "高刷屏", "色域屏幕", "hdmi接口5寸",
+    )),
+    ("交换机/网卡", (
+        "交换机", "poe交换机", "管理交换机", "网卡", "万兆网卡", "2.5g网卡", "光口卡", "sfp+", "cx4", "cx3", "x520", "x540", "x710", "i226", "rtl8125", "rtl8156", "ap6255", "ax210", "be200", "无线网卡", "光模块",
+    )),
+    ("路由器/光猫", (
+        "路由器", "软路由", "硬路由", "旁路由", "光猫", "猫棒", "wifi6", "wifi7", "mesh", "openwrt", "梅林", "ax3000", "ax6000", "be58", "be3600", "rax3000", "红米ax", "华硕rt-", "gt-ax", "中兴巡天", "7615", "ap面板",
+    )),
+    ("NAS/矿渣", (
+        "nas", "群晖", "黑群晖", "威联通", "极空间", "绿联nas", "飞牛", "fnos", "unraid", "私有云", "盘位", "矿渣", "玩客云", "斐讯n1", "n1盒子", "蜗牛星际", "星际蜗牛", "猫盘", "网心云", "京东云", "oes", "魔百盒", "电视盒子", "机顶盒", "齐心nas",
+    )),
+    ("小主机/瘦客户机", (
+        "小主机", "迷你主机", "mini pc", "minipc", "瘦客户机", "云终端", "thin client", "tinyminimicro", "准系统", "工控机", "工控主机", "mac mini", "nuc", "零刻", "铭凡", "天钡", "极摩客", "n100", "n150", "n95", "n97", "n305", "j4125", "j6412", "j1900", "n5105", "hp t6", "hp t7", "wyse", "optiplex micro", "thinkcentre tiny", "elitedesk mini",
+    )),
+    ("开发板/SBC", (
+        "开发板", "树莓派", "raspberry", "香橙派", "orangepi", "纳米派", "nanopi", "香蕉派", "esp32", "esp8266", "stm32", "单片机", "risc-v", "sbc", "rk3588", "rk3568", "rk3566", "rk3399", "rk3288", "全志", "晶晨", "fpga", "arduino", "cyberdeck",
+    )),
+    ("服务器/工作站", (
+        "服务器", "工作站", "机架", "机柜", "poweredge", "proliant", "supermicro", "超微", "xserve", "epyc", "至强", "xeon", "ipmi", "bmc", "阵列卡", "hba", "直通卡", "nvdimm",
+    )),
+    ("存储/SSD/硬盘", (
+        "固态", "ssd", "nvme", "m.2", "u.2", "机械硬盘", "hdd", "企业盘", "氦气盘", "硬盘盒", "移动硬盘", "u盘", "闪迪", "致态", "铠侠", "西数", "希捷", "东芝硬盘", "梵想", "内存卡", "tf卡", "sd卡", "emmc", "颗粒", "磁盘阵列",
+    )),
+    ("内存", (
+        "内存条", "内存", "ddr4", "ddr5", "ddr3", "ecc内存", "rdimm", "sodimm", "金百达", "光威", "海力士a-die", "镁光内存",
+    )),
+    ("显卡", (
+        "显卡", "gpu", "rtx", "gtx", "rx 6", "rx 7", "rx 9", "rx580", "rx590", "radeon", "显卡坞", "矿卡", "独显", "亮机卡", "核显", "arc a", "arc b",
+    )),
+    ("电源/散热/机箱", (
+        "电源", "金牌电源", "全模组", "sfx电源", "flex电源", "服务器电源", "ups", "不间断电源", "散热器", "风冷", "水冷", "机箱", "itx机箱", "matx机箱", "风扇", "硅脂", "电池", "电芯", "锂电池",
+    )),
+    ("CPU/主板", (
+        "主板", "板u", "主板套装", "cpu", "处理器", "锐龙", "酷睿", "ryzen", "intel core", "i5-", "i7-", "i9-", "i3-", "r5 ", "r7 ", "r9 ", "x99", "b650", "b760", "b550", "z790", "h610", "寨板", "妖板", "加密主板",
+    )),
+    ("笔记本", (
+        "笔记本", "轻薄本", "游戏本", "macbook", "thinkpad", "小新pro", "机械革命", "惠普战", "战66", "242g2", "chromebook", "二合一", "laptop",
+    )),
+    ("手机/平板", (
+        "手机", "平板", "ipad", "iphone", "洋垃圾手机", "老旗舰", "pixel", "xperia", "lg v50", "lg v60", "lg g7", "索尼xz", "红米k", "一加", "iqoo", "真我", "小米1", "荣耀", "galaxy", "samsung", "surface", "miix", "postmarketos",
+    )),
+    ("智能家居/摄像", (
+        "智能家居", "home assistant", "zigbee", "网关", "传感器", "摄像头", "摄像机", "监控", "相机", "微单", "镜头", "大疆", "运动相机", "无人机", "云台", "智能门锁", "智能开关", "温湿度",
+    )),
+    ("工具/仪表", (
+        "电烙铁", "热风枪", "焊台", "示波器", "万用表", "螺丝刀", "电动螺丝刀", "维修工具", "热成像", "可调电源", "编程器", "ch341", "逻辑分析仪", "3d打印", "打印机", "标签机", "功率计", "测电仪", "usb表",
+    )),
+)
+
+
+def classify_device_type(
+    title: str,
+    product_name: str = "",
+    hardware: Optional[list[str]] = None,
+    summary: str = "",
+) -> str:
+    """Classify the concrete electronic device/product type (e.g. 数据线/充电, 小主机/瘦客户机)."""
+    # Pass 1: high-precision check on product_name + title first
+    primary = f"{product_name or ''} {title or ''}".lower()
+    for dtype, kws in _DEVICE_TYPE_RULES:
+        if _any_kw(kws, primary):
+            return dtype
+
+    # Pass 2: fallback to hardware chips + short summary
+    hw_str = " ".join(str(x) for x in (hardware or []))
+    secondary = f"{hw_str} {(summary or '')[:180]}".lower()
+    for dtype, kws in _DEVICE_TYPE_RULES:
+        if _any_kw(kws, secondary):
+            return dtype
+
+    return ""

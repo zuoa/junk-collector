@@ -14,6 +14,7 @@ from bs4 import BeautifulSoup
 
 from app.classifier import (
     classify_category,
+    classify_device_type,
     compute_junk_score,
     extract_price,
     extract_tags,
@@ -225,6 +226,7 @@ def _build_item(
 
     price_text, price_cny = extract_price(title_clean, price_hint=price_hint, summary=body_clean or summary_clean)
     category = classify_category(source_id, title_clean, summary_clean, price_cny)
+    device_type = classify_device_type(title_clean, summary=summary_clean)
     tags = extract_tags(title_clean, summary_clean, mall=mall, price_cny=price_cny)
     junk_score = compute_junk_score(source_id, title_clean, price_cny, tags, replies=replies)
 
@@ -237,6 +239,7 @@ def _build_item(
         "source_id": source_id,
         "source_name": SOURCE_MAP[source_id]["short"],
         "category": category,
+        "device_type": device_type,
         "price_text": price_text,
         "price_cny": price_cny,
         "mall": mall.strip(),
