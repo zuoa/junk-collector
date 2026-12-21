@@ -221,10 +221,10 @@ def _build_item(
     summary_clean = _clean_text(summary or body_clean, 320)
     if not title_clean or not url:
         return None
-    if not is_relevant_electronics(source_id, title_clean, summary_clean):
+    price_text, price_cny = extract_price(title_clean, price_hint=price_hint, summary=body_clean or summary_clean)
+    if not is_relevant_electronics(source_id, title_clean, summary_clean, price_cny=price_cny):
         return None
 
-    price_text, price_cny = extract_price(title_clean, price_hint=price_hint, summary=body_clean or summary_clean)
     category = classify_category(source_id, title_clean, summary_clean, price_cny)
     device_type = classify_device_type(title_clean, summary=summary_clean)
     tags = extract_tags(title_clean, summary_clean, mall=mall, price_cny=price_cny)

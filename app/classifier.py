@@ -176,24 +176,92 @@ def extract_price(title: str, price_hint: str = "", summary: str = "") -> tuple[
     return "", None
 
 
-def is_relevant_electronics(source_id: str, title: str, summary: str = "") -> bool:
-    """Filter out non-electronics noise from broad/mixed feeds."""
-    combined = f"{title} {summary[:200]}".lower()
+# Strong authentic 垃圾佬 DNA keywords (retro, surplus, modding, cheap SBC/homelab, teardown, DIY revival)
+JUNK_DNA_KEYWORDS = (
+    "矿渣", "捡垃圾", "洋垃圾", "垃圾佬", "图拉丁", "图吧", "瘦客户机", "云终端", "准系统",
+    "工控机", "工控板", "软路由", "旁路由", "openwrt", "immortalwrt", "padavan", "梅林",
+    "飞牛", "fnos", "黑群晖", "群晖", "pve", "proxmox", "unraid", "esxi", "armbian", "istoreos",
+    "玩客云", "斐讯", "蜗牛", "星际蜗牛", "猫盘", "网心云", "京东云", "魔百盒", "oes", "机顶盒",
+    "拆机", "拆解", "魔改", "硬改", "刷机", "救砖", "固件", "telnet", "uboot", "breed", "ttl",
+    "鸡血bios", "寨板", "妖板", "es版", "工程版", "至强", "xeon", "x99", "x79", "e5-", "e5 ",
+    "epyc", "矿卡", "企业盘", "氦气盘", "u.2", "阵列卡", "hba", "万兆", "2.5g", "光猫", "猫棒",
+    "树莓派", "raspberry", "香橙派", "orangepi", "开发板", "esp32", "stm32", "单片机", "sbc",
+    "rk3588", "rk3568", "rk3566", "rk3399", "rk3288", "n100", "n150", "j4125", "j6412", "j1900",
+    "n5105", "tinyminimicro", "开源掌机", "复古掌机", "老旗舰", "postmarketos", "无头骑士",
+    "白菜", "清仓", "尾货", "官翻", "二手", "闲置", "回血", "明盘", "包邮", "收个", "翻车",
+    "避坑", "趟雷", "电烙铁", "热风枪", "示波器", "万用表", "编程器", "可调电源", "改散热",
+    "lg v50", "lg v60", "lg g7", "pixel", "xperia", "thinkpad", "supermicro", "nvdimm",
+    "server", "homelab", "teardown", "retro", "cyberdeck", "handheld", "thin client", "mini pc",
+)
 
-    # Dedicated hardware/digital sources pass unless explicitly junk/announcement
+# Mainstream consumer PR / new-product launch fluff that 垃圾佬 don't care about
+MAINSTREAM_PR_NOISE = (
+    "曝光", "官宣", "预热", "定档", "发布会", "即将发布", "将支持", "个性化镌刻", "同款",
+    "联名", "礼盒", "旗舰新机", "预约", "开启预售", "图赏", "新配色", "影像旗舰", "折叠屏",
+    "阔直屏", "首销", "正式开售", "新品上市", "新品首发", "明星同款", "时尚", "颜值",
+)
+
+
+def is_relevant_electronics(
+    source_id: str,
+    title: str,
+    summary: str = "",
+    price_cny: Optional[float] = None,
+) -> bool:
+    """Strict 垃圾佬 purity filter: keep affordable bargains, surplus/retro gear, modding & teardowns; drop pricey mainstream retail & PR fluff."""
+    combined = f"{title} {summary[:220]}".lower()
+    t_low = (title or "").lower()
+    has_junk_dna = _any_kw(JUNK_DNA_KEYWORDS, combined)
+
+    # Pure 垃圾佬 / retro / modding / homelab surplus sources pass directly
     if source_id in (
-        "smzdm_digital", "expreview", "sth", "sth_deals", "cnx_software", "liliputing",
-        "v2ex_hardware", "chiphell", "lajilao_top", "fnnas_hardware", "koolcenter",
-        "hackaday", "retro_handhelds", "retro_revival",
+        "sth", "sth_deals", "cnx_software", "liliputing", "v2ex_hardware",
+        "lajilao_top", "fnnas_hardware", "koolcenter", "hackaday",
+        "retro_handhelds", "retro_revival", "chiphell",
     ):
         return True
 
-    # Reject obvious non-electronics noise
+    # Reject obvious non-electronics noise (food, cars, clothing, finance, etc.)
     if _any_kw(NOISE_KEYWORDS, combined):
-        # Allow through only if strong hardware keyword is ALSO present in title
-        t_low = title.lower()
         if not _any_kw(HARDWARE_KEYWORDS, t_low):
             return False
+
+    # Retail deal feeds (值得买数码 / 海淘): strictly enforce 垃圾佬 budget & surplus discipline!
+    # No ¥3000+ commercial NAS, ¥6000+ new flagship phones, ¥1998 monitors, or ordinary ¥239 consumer headphones.
+    if source_id in ("smzdm_digital", "smzdm_haitao"):
+        if _any_kw(MAINSTREAM_PR_NOISE, combined):
+            return False
+        if price_cny is not None:
+            # Hard ceiling for mainstream retail deals
+            if price_cny > 850:
+                return False
+            # ¥120–¥850 retail items MUST have strong 垃圾佬 DNA or be core DIY/networking/storage hardware
+            if price_cny > 120:
+                core_diy_net = (
+                    "固态", "ssd", "nvme", "机械硬盘", "hdd", "企业盘", "内存", "ddr4", "ddr5",
+                    "主板", "cpu", "处理器", "显卡", "交换机", "网卡", "路由器", "光猫", "硬盘盒",
+                    "电烙铁", "热风枪", "示波器", "万用表", "电源", "散热", "机箱",
+                )
+                if not (has_junk_dna or _any_kw(core_diy_net, combined)):
+                    return False
+            # ≤ ¥120 true 百元白菜 gadgets/cables/chargers/tools pass to LLM editorial review
+            return _any_kw(HARDWARE_KEYWORDS, combined) or source_id == "smzdm_digital"
+        return has_junk_dna
+
+    # Community articles (值得买好文): ONLY keep authentic 垃圾佬/矿渣/魔改/折腾/洋垃圾/避坑 articles
+    if source_id == "smzdm_post":
+        if _any_kw(MAINSTREAM_PR_NOISE, t_low) and not has_junk_dna:
+            return False
+        return has_junk_dna
+
+    # Tech news feeds (IT之家 / 超能网): block mainstream phone/laptop launch PR; keep teardowns, price-trend news, SBC/mini-PC & retro
+    if source_id in ("ithome", "expreview"):
+        if _any_kw(MAINSTREAM_PR_NOISE, t_low) and not has_junk_dna:
+            return False
+        if price_cny is not None and price_cny > 1200 and not has_junk_dna:
+            return False
+        price_trend_news = ("涨价", "跌价", "暴跌", "降价", "内存", "固态", "ssd", "ddr4", "ddr5", "矿卡", "硬盘")
+        return has_junk_dna or (_any_kw(price_trend_news, t_low) and _any_kw(HARDWARE_KEYWORDS, t_low))
 
     # Enshan forum: keep networking/router/NAS/hardware/secondhand, drop desktop software & pure IPTV channel lists
     if source_id == "right_enshan":
@@ -208,30 +276,32 @@ def is_relevant_electronics(source_id: str, title: str, summary: str = "") -> bo
 
     # 图拉丁吧 & 贴吧垃圾佬/瘦客户机/软路由/NAS/洋垃圾手机: keep DIY/hardware/secondhand posts, drop off-topic water/spam
     if source_id in ("tieba_tuba", "tieba_junk_bars"):
-        if _any_kw(HARDWARE_KEYWORDS, combined):
+        if has_junk_dna or _any_kw(HARDWARE_KEYWORDS, combined):
             return True
         tuba_extra = (
-            "配置", "装机", "图吧", "预算", "主机", "二手", "闲鱼", "翻车", "捡漏", "矿卡", "寨板",
-            "整机", "散热", "跑分", "超频", "准系统", "索尼", "xzp", "lg", "pixel", "三星", "老旗舰",
-            "瘦客户机", "云终端", "交易", "明盘", "包邮", "出 ", "出一", "收个",
+            "配置", "装机", "预算", "主机", "闲鱼", "捡漏", "整机", "散热", "跑分", "超频",
+            "索尼", "xzp", "三星", "交易", "出 ", "出一",
         )
         return _any_kw(tuba_extra, combined)
 
-    # B站视频搜索: require strong hardware/electronics keyword in title or description (filters out unrelated drama clips containing "垃圾")
+    # B站视频搜索: require strong hardware/electronics keyword
     if source_id in ("bilibili_junk", "bilibili_retro"):
-        return _any_kw(HARDWARE_KEYWORDS, combined)
+        return has_junk_dna or _any_kw(HARDWARE_KEYWORDS, combined)
 
-    # Broad feeds (SMZDM post/haitao, IT之家, NodeSeek, V2EX all4all/deals) require hardware keyword match
-    if _any_kw(HARDWARE_KEYWORDS, combined):
-        return True
-
-    # For V2EX secondhand (all4all), also accept obvious personal electronics sales patterns
-    if source_id == "v2ex_all4all":
-        extra_v2 = ("mac", "air", "pro", "mini", "pad", "watch", "sony", "bose", "logitech", "罗技", "戴尔", "联想", "华为", "小米", "红米", "中兴", "华硕", "技嘉", "微星", "七彩虹", "群晖", "威联通", "极空间", "绿联", "零刻", "铭凡", "倍思", "安克", "酷态科", "京造")
-        if _any_kw(extra_v2, combined):
+    # V2EX secondhand/deals & NodeSeek: cap luxury high-ticket items (> ¥1800) unless enterprise/server/workstation
+    if source_id in ("v2ex_all4all", "v2ex_deals", "nodeseek"):
+        if price_cny is not None and price_cny > 1800:
+            ent_kws = ("服务器", "工作站", "机柜", "阵列", "epyc", "至强", "xeon", "万兆", "企业盘", "supermicro")
+            if not _any_kw(ent_kws, combined):
+                return False
+        if has_junk_dna or _any_kw(HARDWARE_KEYWORDS, combined):
             return True
+        if source_id == "v2ex_all4all":
+            extra_v2 = ("mac", "mini", "pad", "sony", "logitech", "罗技", "戴尔", "联想", "小米", "红米", "中兴", "华硕", "群晖", "零刻", "铭凡", "酷态科")
+            return _any_kw(extra_v2, combined)
+        return False
 
-    return False
+    return has_junk_dna or _any_kw(HARDWARE_KEYWORDS, combined)
 
 
 def classify_category(source_id: str, title: str, summary: str = "", price_cny: Optional[float] = None) -> str:
@@ -353,31 +423,35 @@ def compute_junk_score(
     score = 40
     t_low = title.lower()
 
-    # Price sweet spots for 垃圾佬
+    # Price sweet spots for 垃圾佬 (strong preference for affordable & surplus gear)
     if price_cny is not None:
         if price_cny <= 50:
             score += 24
-        elif price_cny <= 150:
+        elif price_cny <= 180:
             score += 20
         elif price_cny <= 400:
-            score += 14
-        elif price_cny <= 1000:
-            score += 8
+            score += 12
+        elif price_cny <= 800:
+            score += 4
+        elif price_cny > 1200:
+            score -= 12
 
     # High-signal 垃圾佬 keywords
     high_signal = (
-        "矿渣", "捡垃圾", "洋垃圾", "准系统", "openwrt", "软路由", "nas", "史低",
-        "白菜", "国补", "n100", "n150", "poe", "万兆", "2.5g", "包邮", "明盘",
-        "刷机", "拆机", "tinyminimicro", "工控机", "树莓派", "玩客云", "斐讯",
+        "矿渣", "捡垃圾", "洋垃圾", "准系统", "瘦客户机", "openwrt", "软路由", "nas", "史低",
+        "白菜", "清仓", "n100", "j4125", "j6412", "poe", "万兆", "2.5g", "包邮", "明盘",
+        "刷机", "拆机", "硬改", "魔改", "tinyminimicro", "工控机", "树莓派", "玩客云", "斐讯", "x99", "es版",
     )
     hits = sum(1 for k in high_signal if k in t_low)
     score += min(hits * 9, 27)
 
-    # Source signal boost
-    if source_id in ("smzdm_digital", "v2ex_all4all", "right_enshan", "tieba_tuba", "tieba_junk_bars", "chiphell", "lajilao_top", "sth_deals"):
-        score += 8
-    elif source_id in ("v2ex_deals", "bilibili_junk", "bilibili_retro", "sth", "cnx_software", "fnnas_hardware", "koolcenter", "hackaday"):
-        score += 5
+    # Source signal boost (authentic 垃圾佬 communities prioritized over mainstream retail)
+    if source_id in ("lajilao_top", "tieba_tuba", "tieba_junk_bars", "right_enshan", "sth_deals", "bilibili_retro", "bilibili_junk"):
+        score += 10
+    elif source_id in ("fnnas_hardware", "koolcenter", "hackaday", "retro_revival", "v2ex_all4all", "sth", "cnx_software"):
+        score += 6
+    elif source_id in ("smzdm_digital", "ithome", "expreview"):
+        score -= 4
 
     # Community discussion heat
     if replies > 0:
