@@ -237,7 +237,13 @@
                   <svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M5 3.5h10a1 1 0 0 1 1 1v12.2l-6-3.4-6 3.4V4.5a1 1 0 0 1 1-1z"/></svg>
                 </button>
                 {% if item.goofish_query %}
-                <a class="op-btn op-goofish" href="https://www.goofish.com/search?q={{ item.goofish_query | urlencode }}" target="_blank" rel="noopener noreferrer" title="去闲鱼搜「{{ item.goofish_query }}」">闲鱼</a>
+                {% set q_enc = item.goofish_query | urlencode %}
+                <span class="mall-mini-group" aria-label="商城直搜">
+                  <a class="mall-char m-xy" href="https://www.goofish.com/search?q={{ q_enc }}" target="_blank" rel="noopener noreferrer" title="闲鱼搜「{{ item.goofish_query }}」">闲</a>
+                  <a class="mall-char m-tb" href="https://s.taobao.com/search?q={{ q_enc }}" target="_blank" rel="noopener noreferrer" title="淘宝搜「{{ item.goofish_query }}」">淘</a>
+                  <a class="mall-char m-pdd" href="https://mobile.yangkeduo.com/search_result.html?search_key={{ q_enc }}" target="_blank" rel="noopener noreferrer" title="拼多多搜「{{ item.goofish_query }}」">拼</a>
+                  <a class="mall-char m-jd" href="https://search.jd.com/Search?keyword={{ q_enc }}" target="_blank" rel="noopener noreferrer" title="京东搜「{{ item.goofish_query }}」">京</a>
+                </span>
                 {% endif %}
               </div>
             </div>

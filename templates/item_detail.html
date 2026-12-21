@@ -91,13 +91,24 @@
           <a class="btn btn-primary detail-cta-main" href="{{ item.url }}" target="_blank" rel="noopener noreferrer">
             前往原站查看原始链接 ↗
           </a>
-          {% if goofish_kw %}
-          <a class="btn" href="https://www.goofish.com/search?q={{ goofish_kw | urlencode }}" target="_blank" rel="noopener noreferrer">
-            闲鱼搜「{{ goofish_kw }}」↗
-          </a>
-          {% endif %}
           <button type="button" class="btn" id="btnCopyLink">复制本页链接</button>
         </div>
+
+        {% if goofish_kw %}
+        {% set q_enc = goofish_kw | urlencode %}
+        <div class="mall-search-box" aria-label="全网商城比价直搜">
+          <div class="mall-search-info">
+            <span class="mall-search-label">商城搜</span>
+            <span class="mall-search-kw" title="{{ goofish_kw }}">{{ goofish_kw }}</span>
+          </div>
+          <div class="mall-search-btns">
+            <a class="mall-char mall-char-md m-xy" href="https://www.goofish.com/search?q={{ q_enc }}" target="_blank" rel="noopener noreferrer" title="去闲鱼搜「{{ goofish_kw }}」">闲</a>
+            <a class="mall-char mall-char-md m-tb" href="https://s.taobao.com/search?q={{ q_enc }}" target="_blank" rel="noopener noreferrer" title="去淘宝搜「{{ goofish_kw }}」">淘</a>
+            <a class="mall-char mall-char-md m-pdd" href="https://mobile.yangkeduo.com/search_result.html?search_key={{ q_enc }}" target="_blank" rel="noopener noreferrer" title="去拼多多搜「{{ goofish_kw }}」">拼</a>
+            <a class="mall-char mall-char-md m-jd" href="https://search.jd.com/Search?keyword={{ q_enc }}" target="_blank" rel="noopener noreferrer" title="去京东搜「{{ goofish_kw }}」">京</a>
+          </div>
+        </div>
+        {% endif %}
       </header>
 
       <!-- Worth / Not Worth Community Vote Meter -->
@@ -190,17 +201,20 @@
         <h2 class="detail-sec-title">提取到的结构化信息</h2>
         <dl class="spec-grid">
           <div class="spec-cell">
-            <dt>精炼商品名（闲鱼直搜）</dt>
+            <dt>精炼商品名（商城直搜）</dt>
             <dd>
               {% if goofish_kw %}
-                <a class="hw-chip" href="https://www.goofish.com/search?q={{ goofish_kw | urlencode }}" target="_blank" rel="noopener noreferrer">
-                  {{ goofish_kw }} ↗
-                </a>
-                {% if item.product_name %}
-                  <span class="spec-muted" style="font-size:11px;margin-left:5px">AI 提取</span>
-                {% else %}
-                  <span class="spec-muted" style="font-size:11px;margin-left:5px">规则清洗</span>
-                {% endif %}
+                {% set q_enc2 = goofish_kw | urlencode %}
+                <div class="spec-chips" style="align-items:center">
+                  <span class="hw-chip">{{ goofish_kw }}</span>
+                  <span class="mall-mini-group">
+                    <a class="mall-char m-xy" href="https://www.goofish.com/search?q={{ q_enc2 }}" target="_blank" rel="noopener noreferrer" title="闲鱼搜「{{ goofish_kw }}」">闲</a>
+                    <a class="mall-char m-tb" href="https://s.taobao.com/search?q={{ q_enc2 }}" target="_blank" rel="noopener noreferrer" title="淘宝搜「{{ goofish_kw }}」">淘</a>
+                    <a class="mall-char m-pdd" href="https://mobile.yangkeduo.com/search_result.html?search_key={{ q_enc2 }}" target="_blank" rel="noopener noreferrer" title="拼多多搜「{{ goofish_kw }}」">拼</a>
+                    <a class="mall-char m-jd" href="https://search.jd.com/Search?keyword={{ q_enc2 }}" target="_blank" rel="noopener noreferrer" title="京东搜「{{ goofish_kw }}」">京</a>
+                  </span>
+                  <span class="spec-muted" style="font-size:11px">{% if item.product_name %}AI 提取{% else %}规则清洗{% endif %}</span>
+                </div>
               {% else %}
                 <span class="spec-muted">无对应实体商品</span>
               {% endif %}

@@ -162,8 +162,14 @@
         ? `<button type="button" class="op-btn ${item.llm_status === "done" ? "op-ai" : ""}" data-open-reader="${item.id}" title="侧栏快速预览正文与研报 (e)">${readerLabel}</button>`
         : "";
     const goofishTerm = (item.goofish_query || "").trim();
-    const goofishBtn = goofishTerm
-      ? `<a class="op-btn op-goofish" href="https://www.goofish.com/search?q=${encodeURIComponent(goofishTerm)}" target="_blank" rel="noopener noreferrer" title="去闲鱼搜「${escHtml(goofishTerm)}」">闲鱼</a>`
+    const qEnc = goofishTerm ? encodeURIComponent(goofishTerm) : "";
+    const mallBtns = goofishTerm
+      ? `<span class="mall-mini-group" aria-label="商城直搜">` +
+        `<a class="mall-char m-xy" href="https://www.goofish.com/search?q=${qEnc}" target="_blank" rel="noopener noreferrer" title="闲鱼搜「${escHtml(goofishTerm)}」">闲</a>` +
+        `<a class="mall-char m-tb" href="https://s.taobao.com/search?q=${qEnc}" target="_blank" rel="noopener noreferrer" title="淘宝搜「${escHtml(goofishTerm)}」">淘</a>` +
+        `<a class="mall-char m-pdd" href="https://mobile.yangkeduo.com/search_result.html?search_key=${qEnc}" target="_blank" rel="noopener noreferrer" title="拼多多搜「${escHtml(goofishTerm)}」">拼</a>` +
+        `<a class="mall-char m-jd" href="https://search.jd.com/Search?keyword=${qEnc}" target="_blank" rel="noopener noreferrer" title="京东搜「${escHtml(goofishTerm)}」">京</a>` +
+        `</span>`
       : "";
 
     return `
@@ -193,7 +199,7 @@
             <button type="button" class="op-btn op-star ${isStarred ? "is-starred" : ""}" data-star-id="${item.id}" title="加入本地收藏夹 (s)" aria-label="收藏">
               <svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M5 3.5h10a1 1 0 0 1 1 1v12.2l-6-3.4-6 3.4V4.5a1 1 0 0 1 1-1z"/></svg>
             </button>
-            ${goofishBtn}
+            ${mallBtns}
           </div>
         </div>
       </li>`;
@@ -317,8 +323,20 @@
         : `<p style="color:var(--ink-muted)">该条目暂未抓取到更多正文内容，可点击下方按钮查看原帖。</p>`;
 
       const goofishTerm = (it.goofish_query || "").trim();
-      const goofishAction = goofishTerm
-        ? `<a class="btn" href="https://www.goofish.com/search?q=${encodeURIComponent(goofishTerm)}" target="_blank" rel="noopener noreferrer">闲鱼搜「${escHtml(goofishTerm)}」↗</a>`
+      const qEnc = goofishTerm ? encodeURIComponent(goofishTerm) : "";
+      const mallSearchSection = goofishTerm
+        ? `<div class="mall-search-box" aria-label="商城直搜">
+            <div class="mall-search-info">
+              <span class="mall-search-label">商城搜</span>
+              <span class="mall-search-kw" title="${escHtml(goofishTerm)}">${escHtml(goofishTerm)}</span>
+            </div>
+            <div class="mall-search-btns">
+              <a class="mall-char mall-char-md m-xy" href="https://www.goofish.com/search?q=${qEnc}" target="_blank" rel="noopener noreferrer" title="去闲鱼搜「${escHtml(goofishTerm)}」">闲</a>
+              <a class="mall-char mall-char-md m-tb" href="https://s.taobao.com/search?q=${qEnc}" target="_blank" rel="noopener noreferrer" title="去淘宝搜「${escHtml(goofishTerm)}」">淘</a>
+              <a class="mall-char mall-char-md m-pdd" href="https://mobile.yangkeduo.com/search_result.html?search_key=${qEnc}" target="_blank" rel="noopener noreferrer" title="去拼多多搜「${escHtml(goofishTerm)}」">拼</a>
+              <a class="mall-char mall-char-md m-jd" href="https://search.jd.com/Search?keyword=${qEnc}" target="_blank" rel="noopener noreferrer" title="去京东搜「${escHtml(goofishTerm)}」">京</a>
+            </div>
+          </div>`
         : "";
 
       const imgs = Array.isArray(it.images) && it.images.length ? it.images : (it.image_url ? [it.image_url] : []);
@@ -346,10 +364,10 @@
         ${imgsHtml}
         <div class="reader-body-head">采集正文</div>
         <article class="reader-body">${bodyParas}</article>
+        ${mallSearchSection}
         <div class="reader-actions">
           <a class="btn btn-primary" href="${escHtml(it.url)}" target="_blank" rel="noopener noreferrer">访问原始链接 ↗</a>
           <a class="btn" href="/item/${it.id}">完整详情页</a>
-          ${goofishAction}
         </div>
       `;
     } catch {
