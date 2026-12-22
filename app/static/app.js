@@ -44,6 +44,9 @@
     btnClearDevices: $("#btnClearDevices"),
     btnToggleDtypes: $("#btnToggleDtypes"),
     dtypeBar: $("#dtypeBar"),
+    dailyPicksBox: $("#dailyPicksBox"),
+    dailyPicksGrid: $("#dailyPicksGrid"),
+    btnTogglePicks: $("#btnTogglePicks"),
     sortGroup: $("#sortGroup"),
     toggleThumbs: $("#toggleThumbs"),
     feedList: $("#feedList"),
@@ -249,6 +252,7 @@
       }
 
       els.loadMoreWrap.hidden = state.offset >= state.total;
+      syncDailyPicksVisibility();
       syncUrl();
     } catch (err) {
       if (err.name !== "AbortError") {
@@ -583,6 +587,54 @@
     localStorage.setItem("binlog-thumbs", state.showThumbs ? "1" : "0");
     applyThumbsVisibility();
   });
+
+  const PICKS_COLLAPSED_KEY = "binlog-picks-collapsed";
+  function syncDailyPicksVisibility() {
+    if (!els.dailyPicksBox) return;
+    const isDefaultView =
+      state.category === "all" &&
+      !state.deal_type &&
+      state.device_types.length === 0 &&
+      !state.q.trim() &&
+      !state.max_price &&
+      !state.has_price &&
+      !state.worth_buy;
+    els.dailyPicksBox.hidden = !isDefaultView;
+  }
+
+  function applyPicksCollapsed(collapsed) {
+    if (!els.dailyPicksBox || !els.btnTogglePicks) return;
+    els.dailyPicksBox.classList.toggle("is-collapsed", collapsed);
+    els.btnTogglePicks.setAttribute("aria-expanded", collapsed ? "false" : "true");
+    els.btnTogglePicks.textContent = collapsed ? "展开 ▾" : "收起 ▴";
+  }
+
+  if (els.dailyPicksBox) {
+    applyPicksCollapsed(localStorage.getItem(PICKS_COLLAPSED_KEY) === "1");
+    syncDailyPicksVisibility();
+    if (els.btnTogglePicks) {
+      els.btnTogglePicks.addEventListener("click", () => {
+        const next = !els.dailyPicksBox.classList.contains("is-collapsed");
+        localStorage.setItem(PICKS_COLLAPSED_KEY, next ? "1" : "0");
+        applyPicksCollapsed(next);
+      });
+    }
+    els.dailyPicksBox.addEventListener("click", (e) => {
+      const devBtn = e.target.closest("[data-filter-dev]");
+      if (devBtn) {
+        const dt = devBtn.dataset.filterDev;
+        state.device_types = dt ? [dt] : [];
+        syncDeviceTypeUI();
+        loadItems(false);
+        showToast(`已筛选品类：${dt}`);
+        return;
+      }
+      const readerBtn = e.target.closest("[data-open-reader]");
+      if (readerBtn) {
+        openReaderDrawer(readerBtn.dataset.openReader);
+      }
+    });
+  }
 
   els.btnLoadMore.addEventListener("click", () => loadItems(true));
 

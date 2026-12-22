@@ -51,6 +51,7 @@ from app.db import (
     delete_item_comment,
     get_conn,
     get_credential,
+    get_daily_picks,
     get_embedding_config,
     get_embedding_stats,
     get_item_by_id,
@@ -261,7 +262,7 @@ app.mount("/static", CachedStaticFiles(directory=str(STATIC_DIR)), name="static"
 templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
 templates.env.filters["reltime"] = _format_rel_time
 
-ASSET_VERSION = "20261221a"
+ASSET_VERSION = "20261222a"
 VISITOR_COOKIE_NAME = "binlog_vid"
 _comment_rate: dict[str, list[float]] = defaultdict(list)
 
@@ -320,6 +321,18 @@ async def index(
     )
     for it in data["items"]:
         it["goofish_query"] = resolve_goofish_query(it)
+    daily_picks = get_daily_picks(limit=6)
+    for p in daily_picks["items"]:
+        p["goofish_query"] = resolve_goofish_query(p)
+    show_daily_picks = (
+        category == "all"
+        and not source
+        and not deal_type
+        and not device_type
+        and not q
+        and max_price is None
+        and not worth_buy
+    )
     stats = get_stats()
     ecfg = get_embedding_config()
     rag_visible = bool(ecfg.get("rag_enabled", True)) and (bool(ecfg.get("rag_public", True)) or is_admin_request(request))
@@ -335,6 +348,8 @@ async def index(
             "manual_portals": MANUAL_PORTALS,
             "initial_items": data["items"],
             "initial_total": data["total"],
+            "daily_picks": daily_picks,
+            "show_daily_picks": show_daily_picks,
             "stats": stats,
             "active_category": category,
             "active_deal_type": deal_type,
@@ -528,6 +543,26 @@ async def api_item_detail(request: Request, item_id: int):
         item["llm_analyzed_rel"] = _format_rel_time(item["llm_analyzed_ts"])
     return JSONResponse(
         content=item,
+        headers={"Cache-Control": "public, max-age=30"},
+    )
+
+
+@app.get("/api/daily-picks")
+async def api_daily_picks(limit: int = Query(6, ge=1, le=12)):
+    """Public curated daily top picks with source/device-type diversity."""
+    cache_key = f"daily_picks:{_cache_version}:{limit}"
+    now = time.time()
+    cached = _api_cache.get(cache_key)
+    if cached and now - cached[0] < _CACHE_TTL:
+        payload = cached[1]
+    else:
+        payload = get_daily_picks(limit=limit)
+        for p in payload["items"]:
+            p["rel_time"] = _format_rel_time(p["published_ts"])
+            p["goofish_query"] = resolve_goofish_query(p)
+        _api_cache[cache_key] = (now, payload)
+    return JSONResponse(
+        content=payload,
         headers={"Cache-Control": "public, max-age=30"},
     )
 

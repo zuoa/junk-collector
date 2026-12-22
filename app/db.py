@@ -899,6 +899,183 @@ def get_related_items(category: str, exclude_id: int, limit: int = 6) -> list[di
     return [dict(r) for r in rows]
 
 
+def get_daily_picks(limit: int = 6) -> dict[str, Any]:
+    """Return top-N highest-value verified 垃圾佬 picks for today (falling back gracefully to 24h/48h in early morning)."""
+    now_ts = int(time.time())
+    now_cn = datetime.fromtimestamp(now_ts, _CN_TZ)
+    start_of_today = int(now_cn.replace(hour=0, minute=0, second=0, microsecond=0).timestamp())
+    cutoff_24h = now_ts - 86400
+    cutoff_48h = now_ts - 48 * 3600
+    date_label = f"{now_cn.month}月{now_cn.day}日"
+
+    req_review, min_stars = get_public_review_gate()
+    review_sql = "AND llm_status = 'done' AND COALESCE(worth_stars, 0) >= ?" if req_review else ""
+
+    select_cols = """
+        SELECT id, url_hash, title, url, source_id, source_name, category,
+               price_text, price_cny, price_note, mall, summary,
+               LENGTH(COALESCE(content, '')) > 20 AS has_content,
+               tags_json, hardware_json, product_name, deal_type, COALESCE(device_type, '') AS device_type,
+               ai_summary, ai_verdict, worth_stars,
+               COALESCE(price_level, '') AS price_level,
+               COALESCE(market_ref, '') AS market_ref,
+               price_diff_pct,
+               COALESCE(price_advice, '') AS price_advice,
+               COALESCE(benchmark_json, '{}') AS benchmark_json,
+               llm_status, llm_model, llm_analyzed_ts,
+               COALESCE(is_valid, 1) AS is_valid,
+               COALESCE(invalid_reason, '') AS invalid_reason,
+               COALESCE(worth_up, 0) AS worth_up,
+               COALESCE(worth_down, 0) AS worth_down,
+               COALESCE(comment_count, 0) AS comment_count,
+               image_url, author, replies, junk_score, published_ts, fetched_ts
+        FROM items
+    """
+
+    with get_conn() as conn:
+        params: list[Any] = [cutoff_48h]
+        if req_review:
+            params.append(min_stars)
+        rows = conn.execute(
+            f"""
+            {select_cols}
+            WHERE COALESCE(is_valid, 1) = 1
+              AND published_ts >= ?
+              {review_sql}
+            ORDER BY COALESCE(worth_stars, 0) DESC, junk_score DESC, published_ts DESC
+            LIMIT 160
+            """,
+            params,
+        ).fetchall()
+
+        all_recent = [_format_row(r, include_content=False) for r in rows]
+        today_items = [it for it in all_recent if int(it.get("published_ts") or 0) >= start_of_today]
+        items_24h = [it for it in all_recent if int(it.get("published_ts") or 0) >= cutoff_24h]
+        today_count = len(today_items)
+
+        if today_count >= limit:
+            pool = today_items
+            scope_label = "今日精选"
+        elif len(items_24h) >= min(limit, 3):
+            pool = items_24h
+            scope_label = "今日 · 近24h精选"
+        elif all_recent:
+            pool = all_recent
+            scope_label = "近48h精选"
+        else:
+            fb_params: list[Any] = []
+            if req_review:
+                fb_params.append(min_stars)
+            fb_rows = conn.execute(
+                f"""
+                {select_cols}
+                WHERE COALESCE(is_valid, 1) = 1
+                  {review_sql}
+                ORDER BY COALESCE(worth_stars, 0) DESC, junk_score DESC, published_ts DESC
+                LIMIT 40
+                """,
+                fb_params,
+            ).fetchall()
+            pool = [_format_row(r, include_content=False) for r in fb_rows]
+            scope_label = "近期精选"
+
+    plvl_bonus_map = {
+        "神价闭眼冲": 24,
+        "好价值得买": 14,
+        "行情平价": 2,
+        "偏贵不值": -18,
+    }
+
+    scored: list[tuple[int, dict[str, Any]]] = []
+    for it in pool:
+        stars = int(it.get("worth_stars") or 0)
+        junk = int(it.get("junk_score") or 0)
+        plvl_bonus = plvl_bonus_map.get(it.get("price_level") or "", 0)
+        is_today = int(it.get("published_ts") or 0) >= start_of_today
+        today_bonus = 12 if is_today else 0
+        p = it.get("price_cny")
+        bargain_bonus = 0
+        if p is not None:
+            try:
+                pf = float(p)
+                if 0 < pf <= 150:
+                    bargain_bonus = 6
+                elif 0 < pf <= 400:
+                    bargain_bonus = 3
+            except (TypeError, ValueError):
+                pass
+        vote_delta = max(-12, min(20, (int(it.get("worth_up") or 0) - int(it.get("worth_down") or 0)) * 4))
+        summary_bonus = 4 if (it.get("ai_summary") or "").strip() else 0
+        base_score = stars * 20 + junk + plvl_bonus + today_bonus + bargain_bonus + vote_delta + summary_bonus
+        it["is_today"] = is_today
+        it["pick_score"] = int(base_score)
+        scored.append((base_score, it))
+
+    # Greedy selection with source cap (max 2 per source) & device-type diversity bonus
+    remaining = list(scored)
+    picked: list[dict[str, Any]] = []
+    src_counts: dict[str, int] = {}
+    seen_devs: set[str] = set()
+    seen_cats: set[str] = set()
+    seen_prods: set[str] = set()
+
+    def _pick_one(enforce_src_cap: bool) -> bool:
+        best_idx = -1
+        best_val = -10**9
+        for idx, (bscore, cand) in enumerate(remaining):
+            sid = cand.get("source_id") or ""
+            if enforce_src_cap and src_counts.get(sid, 0) >= 2:
+                continue
+            dev = (cand.get("device_type") or "").strip()
+            cat = (cand.get("category") or "").strip()
+            prod = (cand.get("product_name") or "").strip().lower()
+            val = bscore
+            if dev and dev not in seen_devs:
+                val += 6
+            if cat and cat not in seen_cats:
+                val += 3
+            if prod and prod in seen_prods:
+                val -= 25
+            # Deterministic tie-break: newer first
+            if val > best_val or (
+                val == best_val
+                and best_idx >= 0
+                and int(cand.get("published_ts") or 0) > int(remaining[best_idx][1].get("published_ts") or 0)
+            ):
+                best_val = val
+                best_idx = idx
+        if best_idx < 0:
+            return False
+        _, chosen = remaining.pop(best_idx)
+        picked.append(chosen)
+        sid = chosen.get("source_id") or ""
+        src_counts[sid] = src_counts.get(sid, 0) + 1
+        dev = (chosen.get("device_type") or "").strip()
+        if dev:
+            seen_devs.add(dev)
+        cat = (chosen.get("category") or "").strip()
+        if cat:
+            seen_cats.add(cat)
+        prod = (chosen.get("product_name") or "").strip().lower()
+        if prod:
+            seen_prods.add(prod)
+        return True
+
+    while len(picked) < limit and remaining:
+        if not _pick_one(enforce_src_cap=True):
+            break
+    while len(picked) < limit and remaining:
+        if not _pick_one(enforce_src_cap=False):
+            break
+
+    return {
+        "date_label": date_label,
+        "scope_label": scope_label,
+        "today_count": today_count,
+        "items": picked,
+    }
+
+
 def get_user_vote(item_id: int, voter_key: str) -> int:
     if not voter_key:
         return 0

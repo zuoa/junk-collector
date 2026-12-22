@@ -146,6 +146,68 @@
       </div>
     </section>
 
+    <!-- Today's Curated Top Picks (今日精选) -->
+    {% if daily_picks and daily_picks['items'] %}
+    <section class="picks-box" id="dailyPicksBox" {% if not show_daily_picks %}hidden{% endif %} aria-label="今日精选推荐">
+      <div class="picks-head">
+        <div class="picks-title-group">
+          <span class="picks-badge" aria-hidden="true">★</span>
+          <h2 class="picks-title">今日精选</h2>
+          <span class="picks-scope">{{ daily_picks.date_label }} · {{ daily_picks.scope_label }}</span>
+          <span class="picks-hint">AI 高星 + 神价/折腾高价值 · 多信源去重 Top {{ daily_picks['items']|length }}</span>
+        </div>
+        <button type="button" class="expand-btn picks-toggle-btn" id="btnTogglePicks" aria-expanded="true">收起 ▴</button>
+      </div>
+      <div class="picks-grid" id="dailyPicksGrid">
+        {% for p in daily_picks['items'] %}
+        <article class="pick-card {% if loop.index <= 3 %}is-top3{% endif %}" data-id="{{ p.id }}">
+          <div class="pick-top">
+            <span class="pick-rank">#{{ loop.index }}</span>
+            {% if p.price_text %}
+              <span class="pick-price {% if p.price_cny is not none and p.price_cny <= 100 %}is-bargain{% endif %}">{{ p.price_text }}</span>
+            {% else %}
+              <span class="price-stamp stamp-{{ p.category }}">
+                {% if p.category == 'secondhand' %}二手{% elif p.category == 'minipc_nas' %}矿渣/网{% elif p.category == 'tinker' %}刷机折腾{% elif p.category == 'diy_parts' %}DIY配件{% elif p.category == 'overseas' %}海外{% else %}好价{% endif %}
+              </span>
+            {% endif %}
+            {% if p.price_level in ('神价闭眼冲', '好价值得买') %}
+              <span class="plvl-tag {{ 'plvl-god' if p.price_level == '神价闭眼冲' else 'plvl-good' }}">{{ p.price_level }}</span>
+            {% endif %}
+            {% if p.worth_stars %}
+              <span class="star-pill" title="AI 推荐星级">★{{ p.worth_stars }}</span>
+            {% endif %}
+            <span class="pick-src">{{ p.source_name }}</span>
+          </div>
+          <a class="pick-title" href="/item/{{ p.id }}" title="{{ p.title }}">{{ p.title }}</a>
+          {% if p.ai_summary or p.ai_verdict %}
+          <p class="pick-reason">{{ p.ai_summary or p.ai_verdict }}</p>
+          {% endif %}
+          <div class="pick-foot">
+            <div class="pick-foot-left">
+              {% if p.device_type %}
+              <button type="button" class="dev-pill" data-filter-dev="{{ p.device_type }}" title="点击筛选「{{ p.device_type }}」">{{ p.device_type }}</button>
+              {% endif %}
+              <time class="pick-time" datetime="{{ p.published_ts }}">{{ p.published_ts | reltime }}</time>
+            </div>
+            <div class="pick-foot-right">
+              <button type="button" class="op-btn op-ai" data-open-reader="{{ p.id }}" title="侧栏快速预览研报">研报</button>
+              {% if p.goofish_query %}
+              {% set pq_enc = p.goofish_query | urlencode %}
+              <span class="mall-mini-group" aria-label="商城直搜">
+                <a class="mall-char m-xy" href="https://www.goofish.com/search?q={{ pq_enc }}" target="_blank" rel="noopener noreferrer" title="闲鱼搜「{{ p.goofish_query }}」">闲</a>
+                <a class="mall-char m-tb" href="https://s.taobao.com/search?q={{ pq_enc }}" target="_blank" rel="noopener noreferrer" title="淘宝搜「{{ p.goofish_query }}」">淘</a>
+                <a class="mall-char m-pdd" href="https://mobile.yangkeduo.com/search_result.html?search_key={{ pq_enc }}" target="_blank" rel="noopener noreferrer" title="拼多多搜「{{ p.goofish_query }}」">拼</a>
+                <a class="mall-char m-jd" href="https://search.jd.com/Search?keyword={{ pq_enc }}" target="_blank" rel="noopener noreferrer" title="京东搜「{{ p.goofish_query }}」">京</a>
+              </span>
+              {% endif %}
+            </div>
+          </div>
+        </article>
+        {% endfor %}
+      </div>
+    </section>
+    {% endif %}
+
     <!-- Status Summary Line -->
     <div class="feed-meta-bar">
       <div class="feed-meta-left" id="feedSummary">
